@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { ShieldAlert } from 'lucide-react';
 import { ConflictModal } from './components/ConflictModal';
 import { FirstConnectModal } from './components/FirstConnectModal';
+import { MediaUploadBanner } from './components/MediaUploadBanner';
 import { BottomTabBar, SidebarNav } from './components/Navigation';
 import { useHashRoute } from './hooks/useHashRoute';
 import { AddBrowseScreen } from './screens/AddBrowseScreen';
@@ -10,6 +11,7 @@ import { SettingsScreen } from './screens/SettingsScreen';
 import { StudyScreen } from './screens/StudyScreen';
 import { StatsScreen } from './screens/StatsScreen';
 import { AppProvider, useApp } from './state/AppContext';
+import { MediaUploadProvider } from './state/MediaUploadContext';
 
 const OfflineBanner: React.FC = () => {
   const [online, setOnline] = useState(
@@ -148,7 +150,9 @@ const AppShell: React.FC = () => {
                 />
               )}
               {route.name === 'stats' && <StatsScreen />}
-              {route.name === 'settings' && <SettingsScreen onOpenConflicts={openConflicts} />}
+              {route.name === 'settings' && (
+                <SettingsScreen onOpenConflicts={openConflicts} onNavigate={navigate} />
+              )}
             </div>
           </main>
 
@@ -156,6 +160,10 @@ const AppShell: React.FC = () => {
         </div>
       )}
 
+      <MediaUploadBanner
+        hidden={route.name === 'settings'}
+        onOpenSettings={() => navigate({ name: 'settings' })}
+      />
       <FirstConnectModal />
       <ConflictModal open={conflictModalOpen} onClose={() => setConflictModalOpen(false)} />
 
@@ -191,7 +199,9 @@ const AppShell: React.FC = () => {
 export default function App() {
   return (
     <AppProvider>
-      <AppShell />
+      <MediaUploadProvider>
+        <AppShell />
+      </MediaUploadProvider>
     </AppProvider>
   );
 }

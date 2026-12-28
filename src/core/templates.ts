@@ -91,10 +91,98 @@ function formatClozeText(raw: string, activeOrdinal: number, reveal: boolean): s
   );
 }
 
-function interpolateTemplate(template: string, fields: Record<string, string>): string {
-  return template.replace(FIELD_REGEX, (_full, fieldName: string) => {
-    return stripAudioTags(fields[fieldName] ?? '');
+const ANKI_FIELD_REGEX = /\{\{(?:[a-zA-Z0-9_-]+:)*([^}#^/]+?)\}\}/g;
+
+function getFieldCaseInsensitive(fields: Record<string, string>, name: string): string {
+  if (name in fields) return fields[name] ?? '';
+  const lower = name.toLowerCase();
+  for (const [k, v] of Object.entries(fields)) {
+    if (k.toLowerCase() === lower) return v ?? '';
+  }
+  return '';
+}
+
+function collectAudioFromTemplate(template: string, fields: Record<string, string>): string[] {
+  const refs: string[] = [];
+  const seen = new Set<string>();
+  const regex = new RegExp(ANKI_FIELD_REGEX.source, 'g');
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(template)) !== null) {
+    const rawKey = match[1].trim();
+    if (!rawKey || rawKey === 'FrontSide' || rawKey === 'Deck' || rawKey === 'Subdeck' || rawKey === 'Tags') {
+      continue;
+    }
+    const fieldVal = getFieldCaseInsensitive(fields, rawKey);
+    for (const ref of extractAudioRefs(fieldVal)) {
+      if (!seen.has(ref)) {
+        seen.add(ref);
+        refs.push(ref);
+      }
+    }
+  }
+  return refs;
+}
+
+function evaluateConditionals(template: string, fields: Record<string, string>): string {
+  let out = template;
+  // Iteratively resolve {{#Field}}...{{/Field}} and {{^Field}}...{{/Field}} (supports modest nesting)
+  for (let pass = 0; pass < 4; pass++) {
+    const prev = out;
+    out = out.replace(
+      /\{\{#([^}]+)\}\}([\s\S]*?)\{\{\/\1\}\}/g,
+      (_full, fieldName: string, body: string) => {
+        const val = getFieldCaseInsensitive(fields, fieldName.trim()).trim();
+        return val ? body : '';
+      },
+    );
+    out = out.replace(
+      /\{\{\^([^}]+)\}\}([\s\S]*?)\{\{\/\1\}\}/g,
+      (_full, fieldName: string, body: string) => {
+        const val = getFieldCaseInsensitive(fields, fieldName.trim()).trim();
+        return !val ? body : '';
+      },
+    );
+    if (out === prev) break;
+  }
+  return out;
+}
+
+function interpolateTemplate(
+  template: string,
+  fields: Record<string, string>,
+  opts?: { activeClozeOrdinal?: number; revealCloze?: boolean; frontSideHtml?: string },
+): string {
+  let out = evaluateConditionals(template, fields);
+  if (opts?.frontSideHtml !== undefined) {
+    out = out.replace(/\{\{FrontSide\}\}/g, () => opts.frontSideHtml ?? '');
+  }
+  out = out.replace(
+    /\{\{cloze:([^}]+)\}\}/g,
+    (_full, fieldName: string) => {
+      const val = getFieldCaseInsensitive(fields, fieldName.trim());
+      return formatClozeText(val, opts?.activeClozeOrdinal ?? 0, Boolean(opts?.revealCloze));
+    },
+  );
+  out = out.replace(/\{\{text:([^}]+)\}\}/g, (_full, fieldName: string) => {
+    return stripHtml(getFieldCaseInsensitive(fields, fieldName.trim()));
   });
+  out = out.replace(/\{\{type:([^}]+)\}\}/g, () => '');
+  out = out.replace(/\{\{hint:([^}]+)\}\}/g, (_full, fieldName: string) => {
+    const val = stripAudioTags(getFieldCaseInsensitive(fields, fieldName.trim()));
+    return val ? `<div class="card-hint">${val}</div>` : '';
+  });
+  out = out.replace(/\{\{Tags\}\}/g, () => '');
+  out = out.replace(/\{\{Deck\}\}/g, () => '');
+  out = out.replace(/\{\{Subdeck\}\}/g, () => '');
+  out = out.replace(/\{\{Card\}\}/g, () => '');
+  out = out.replace(FIELD_REGEX, (_full, fieldName: string) => {
+    return stripAudioTags(getFieldCaseInsensitive(fields, fieldName));
+  });
+  // Catch custom field names with spaces or Cyrillic/Unicode letters
+  out = out.replace(/\{\{([^{}:#/]+)\}\}/g, (_full, fieldName: string) => {
+    return stripAudioTags(getFieldCaseInsensitive(fields, fieldName.trim()));
+  });
+  return out;
 }
 
 export interface RenderedCard {
@@ -118,8 +206,11 @@ export function renderCardContent(
   ordinal: number,
 ): RenderedCard {
   if (noteType.kind === 'cloze') {
-    const rawText = note.fields.Text ?? '';
-    const extra = stripAudioTags(note.fields.Extra ?? '');
+    const textFieldKey = noteType.fields[0] ?? 'Text';
+    const extraFieldKey = noteType.fields[1] ?? 'Extra';
+    const rawText = note.fields[textFieldKey] ?? note.fields.Text ?? '';
+    const rawExtra = note.fields[extraFieldKey] ?? note.fields.Extra ?? '';
+    const extra = stripAudioTags(rawExtra);
     const audio = extractAudioRefs(rawText);
     return {
       frontHtml: formatClozeText(rawText, ordinal, false),
@@ -127,7 +218,7 @@ export function renderCardContent(
       extraHtml: extra,
       noteHtml: '',
       audioFront: audio,
-      audioBack: extractAudioRefs(note.fields.Extra ?? ''),
+      audioBack: extractAudioRefs(rawExtra),
       isCloze: true,
       isReversed: false,
     };
@@ -135,24 +226,36 @@ export function renderCardContent(
 
   const template =
     noteType.templates.find((t) => t.ordinal === ordinal) ?? noteType.templates[0];
-  const rawFront = interpolateTemplate(template?.front ?? '{{Front}}', note.fields);
-  const rawBack = interpolateTemplate(template?.back ?? '{{Back}}', note.fields);
+  const fallbackFrontField = noteType.fields[0] ?? 'Front';
+  const fallbackBackField = noteType.fields[1] ?? 'Back';
+  const frontTpl = template?.front ?? `{{${fallbackFrontField}}}`;
+  const rawBackTpl = template?.back ?? `{{${fallbackBackField}}}`;
+  const hasFrontSide = /\{\{FrontSide\}\}/.test(rawBackTpl);
+
+  const rawFront = interpolateTemplate(frontTpl, note.fields);
+  const rawBack = hasFrontSide
+    ? interpolateTemplate(rawBackTpl.replace(/\{\{FrontSide\}\}\s*(<hr[^>]*>)?/i, ''), note.fields, {
+        frontSideHtml: '',
+      })
+    : interpolateTemplate(rawBackTpl, note.fields);
+
   const example = stripAudioTags(note.fields.Example ?? '');
   const extraNote = stripAudioTags(note.fields.Note ?? '');
 
-  const frontFieldKey = template?.front.includes('Back') ? 'Back' : 'Front';
-  const backFieldKey = template?.back.includes('Front') ? 'Front' : 'Back';
+  const audioFront = collectAudioFromTemplate(frontTpl, note.fields);
+  const backAudioRaw = [
+    ...collectAudioFromTemplate(rawBackTpl.replace(/\{\{FrontSide\}\}/g, ''), note.fields),
+    ...extractAudioRefs(note.fields.Example ?? ''),
+  ];
+  const audioBack = Array.from(new Set(backAudioRaw));
 
   return {
     frontHtml: rawFront,
     backHtml: rawBack,
     extraHtml: example,
     noteHtml: extraNote,
-    audioFront: extractAudioRefs(note.fields[frontFieldKey] ?? ''),
-    audioBack: [
-      ...extractAudioRefs(note.fields[backFieldKey] ?? ''),
-      ...extractAudioRefs(note.fields.Example ?? ''),
-    ],
+    audioFront,
+    audioBack,
     isCloze: false,
     isReversed: ordinal > 0,
   };

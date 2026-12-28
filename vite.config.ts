@@ -19,6 +19,7 @@ export default defineConfig(() => {
           'pwa-192x192.png',
           'pwa-512x512.png',
           'pwa-maskable-512x512.png',
+          'sql-wasm.wasm',
         ],
         manifest: {
           id: './',
@@ -113,6 +114,9 @@ export default defineConfig(() => {
     ],
     // Pre-bundle pre-installed React hook libraries at boot so lazy discovery
     // with HMR disabled cannot split React across mismatched .vite/deps hashes.
+    worker: {
+      format: 'es' as const,
+    },
     optimizeDeps: {
       include: ['react', 'react-dom', 'react-dom/client', 'lucide-react'],
     },

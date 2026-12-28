@@ -310,6 +310,7 @@ export function mergeNotesThreeWay(
       fields: mergedFields,
       fieldUpdatedAt: mergedFieldUpdatedAt,
       tags: mergedTags,
+      ...(l.guid || r.guid ? { guid: l.guid ?? r.guid } : {}),
       createdAt: Math.min(l.createdAt, r.createdAt),
       updatedAt: Math.max(l.updatedAt, r.updatedAt),
     });
@@ -454,11 +455,28 @@ export function mergeMetaThreeWay(
       ? remote.settings
       : local.settings;
 
+  const mergedMediaIndex: NonNullable<MetaDocument['mediaIndex']> = {
+    ...(local.mediaIndex ?? {}),
+  };
+  for (const [sha, entry] of Object.entries(remote.mediaIndex ?? {})) {
+    const prev = mergedMediaIndex[sha];
+    if (!prev) {
+      mergedMediaIndex[sha] = entry;
+    } else {
+      mergedMediaIndex[sha] = {
+        ...prev,
+        originalNames: Array.from(new Set([...(prev.originalNames ?? []), ...(entry.originalNames ?? [])])),
+        createdAt: Math.min(prev.createdAt ?? entry.createdAt, entry.createdAt),
+      };
+    }
+  }
+
   return {
     schemaVersion: Math.max(local.schemaVersion, remote.schemaVersion) as MetaDocument['schemaVersion'],
     collectionId: remote.collectionId ?? local.collectionId,
     isDemoSeed: false,
     shards: { ...(local.shards ?? {}), ...(remote.shards ?? {}) },
+    ...(Object.keys(mergedMediaIndex).length > 0 ? { mediaIndex: mergedMediaIndex } : {}),
     decks,
     noteTypes: noteTypes.length > 0 ? noteTypes : local.noteTypes,
     presets: presets.length > 0 ? presets : local.presets,

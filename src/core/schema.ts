@@ -80,6 +80,8 @@ export interface Note {
   /** Временные метки изменения по каждому полю для будущего field-level 3-way merge */
   fieldUpdatedAt: Record<string, number>;
   tags: string[];
+  /** Устойчивый идентификатор Anki для дедупликации повторного импорта .apkg */
+  guid?: string;
   createdAt: number;
   updatedAt: number;
 }
@@ -154,17 +156,44 @@ export interface AppSettings {
   showKeyboardHints: boolean;
   defaultPresetId: string;
   autoPlayAudio: boolean;
+  /** Автовоспроизведение аудио при показе обратной стороны карточки */
+  autoPlayAudioBack?: boolean;
   updatedAt: number;
 }
 
 export interface MediaRef {
   sha256: string;
-  /** Относительный путь в будущем репозитории GitHub: media/{h0h1}/{sha256}.mp3 */
+  /** Относительный путь в репозитории GitHub: media/{h0h1}/{sha256}.{ext} */
   path: string;
   mimeType: string;
   size: number;
   originalName: string;
   createdAt: number;
+}
+
+export interface MediaIndexEntry {
+  sha256: string;
+  path: string;
+  ext: string;
+  mimeType: string;
+  size: number;
+  originalNames: string[];
+  createdAt: number;
+}
+
+export type MediaQueueStatus = 'pending' | 'blob_uploaded' | 'committed' | 'error';
+
+export interface MediaQueueItem {
+  sha256: string;
+  path: string;
+  ext: string;
+  mimeType: string;
+  size: number;
+  status: MediaQueueStatus;
+  gitBlobSha?: string;
+  retries: number;
+  lastError?: string | null;
+  updatedAt: number;
 }
 
 // === Шардированная структура JSON v1 для GitHub-синхронизации (Этап 2/3) ===
@@ -177,6 +206,8 @@ export interface MetaDocument {
   isDemoSeed?: boolean;
   /** Карта шардов заметок: deckId -> список путей (data/decks/{deckId}.json или p000.json...) */
   shards?: Record<string, string[]>;
+  /** Реестр медиафайлов по SHA-256 (метаданные без бинарных Blob) */
+  mediaIndex?: Record<string, MediaIndexEntry>;
   decks: Deck[];
   noteTypes: NoteType[];
   presets: Sm2Preset[];
@@ -315,5 +346,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
   showKeyboardHints: true,
   defaultPresetId: DEFAULT_SM2_PRESET.id,
   autoPlayAudio: true,
+  autoPlayAudioBack: false,
   updatedAt: 0,
 };

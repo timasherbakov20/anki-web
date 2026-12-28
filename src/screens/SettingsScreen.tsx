@@ -1,13 +1,16 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Download, PackagePlus, RotateCcw, Upload } from 'lucide-react';
+import { Download, RotateCcw, Upload } from 'lucide-react';
 import type { Sm2Preset, ThemeMode } from '../core';
+import type { AppRoute } from '../hooks/useHashRoute';
 import { useApp } from '../state/AppContext';
 import { PWAInstallButton } from '../components/PWAInstallButton';
 import { GitHubSyncSection } from '../components/GitHubSyncSection';
+import { ApkgImportSection } from '../components/ApkgImportSection';
 
-export const SettingsScreen: React.FC<{ onOpenConflicts?: () => void }> = ({
-  onOpenConflicts,
-}) => {
+export const SettingsScreen: React.FC<{
+  onOpenConflicts?: () => void;
+  onNavigate?: (next: AppRoute) => void;
+}> = ({ onOpenConflicts, onNavigate }) => {
   const {
     meta,
     updateSettings,
@@ -206,6 +209,52 @@ export const SettingsScreen: React.FC<{ onOpenConflicts?: () => void }> = ({
             style={{ width: 20, height: 20, accentColor: 'var(--accent)' }}
             checked={settings.showKeyboardHints}
             onChange={(e) => void updateSettings({ showKeyboardHints: e.target.checked })}
+          />
+        </label>
+
+        <label
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+            paddingTop: 14,
+            borderTop: '1px solid var(--border-subtle)',
+            cursor: 'pointer',
+          }}
+        >
+          <div>
+            <div style={{ fontSize: 14, fontWeight: 600 }}>Автовоспроизведение аудио (лицевая сторона)</div>
+            <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>Проигрывать при открытии карточки</div>
+          </div>
+          <input
+            type="checkbox"
+            style={{ width: 20, height: 20, accentColor: 'var(--accent)' }}
+            checked={settings.autoPlayAudio}
+            onChange={(e) => void updateSettings({ autoPlayAudio: e.target.checked })}
+          />
+        </label>
+
+        <label
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+            paddingTop: 14,
+            borderTop: '1px solid var(--border-subtle)',
+            cursor: 'pointer',
+          }}
+        >
+          <div>
+            <div style={{ fontSize: 14, fontWeight: 600 }}>Автовоспроизведение аудио (оборотная сторона)</div>
+            <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>Проигрывать после нажатия «Показать ответ»</div>
+          </div>
+          <input
+            type="checkbox"
+            style={{ width: 20, height: 20, accentColor: 'var(--accent)' }}
+            checked={Boolean(settings.autoPlayAudioBack)}
+            onChange={(e) => void updateSettings({ autoPlayAudioBack: e.target.checked })}
           />
         </label>
 
@@ -432,16 +481,8 @@ export const SettingsScreen: React.FC<{ onOpenConflicts?: () => void }> = ({
       {/* GitHub Sync (Stage 2) */}
       <GitHubSyncSection onOpenConflicts={onOpenConflicts} />
 
-      {/* Stage 3 Roadmap Card */}
-      <section className="surface-card" style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 8 }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 15, fontWeight: 700 }}>
-          <PackagePlus size={18} style={{ color: 'var(--text-muted)' }} />
-          <span>Импорт .apkg и медиа</span>
-        </div>
-        <p style={{ margin: 0, fontSize: 13, lineHeight: 1.5, color: 'var(--text-secondary)' }}>
-          Запланировано на Этап 3: разбор колод Anki (.apkg) в Web Worker, извлечение и дедупликация аудио .mp3 по SHA-256 и встроенная библиотека колод.
-        </p>
-      </section>
+      {/* Stage 3.1: 3-step .apkg Import & Background Media Upload */}
+      <ApkgImportSection onNavigate={onNavigate} />
     </div>
   );
 };

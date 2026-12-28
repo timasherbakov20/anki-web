@@ -12,6 +12,9 @@ import {
   type DeckNotesDocument,
   type DeckSrsDocument,
   type FullBackupDocument,
+  type MediaIndexEntry,
+  type MediaQueueItem,
+  type MediaQueueStatus,
   type MediaRef,
   type MetaDocument,
   type Note,
@@ -29,7 +32,16 @@ import {
 import { buildDemoSeed } from './seed';
 
 const DB_NAME = 'karta-srs-db';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
+
+export interface ImportCheckpoint {
+  id: string;
+  fileName: string;
+  processedNotes: number;
+  totalNotes: number;
+  mediaExtracted: number;
+  updatedAt: number;
+}
 
 interface KartaDbSchema extends DBSchema {
   meta: {
@@ -62,6 +74,15 @@ interface KartaDbSchema extends DBSchema {
   syncState: {
     key: string;
     value: unknown;
+  };
+  media_queue: {
+    key: string;
+    value: MediaQueueItem;
+    indexes: { 'by-status': MediaQueueStatus };
+  };
+  import_checkpoints: {
+    key: string;
+    value: ImportCheckpoint;
   };
 }
 
@@ -97,6 +118,13 @@ function getDb(): Promise<IDBPDatabase<KartaDbSchema>> {
         }
         if (!db.objectStoreNames.contains('syncState')) {
           db.createObjectStore('syncState');
+        }
+        if (!db.objectStoreNames.contains('media_queue')) {
+          const mq = db.createObjectStore('media_queue', { keyPath: 'sha256' });
+          mq.createIndex('by-status', 'status');
+        }
+        if (!db.objectStoreNames.contains('import_checkpoints')) {
+          db.createObjectStore('import_checkpoints', { keyPath: 'id' });
         }
       },
     });
@@ -177,6 +205,7 @@ function normalizeMeta(meta: MetaDocument): MetaDocument {
     collectionId: meta.collectionId || createId('col'),
     isDemoSeed: meta.isDemoSeed ?? false,
     shards: meta.shards ?? {},
+    ...(meta.mediaIndex ? { mediaIndex: meta.mediaIndex } : {}),
     decks: meta.decks ?? [],
     noteTypes: meta.noteTypes?.length ? meta.noteTypes : DEFAULT_NOTE_TYPES,
     presets: meta.presets?.length ? meta.presets : [DEFAULT_SM2_PRESET],
@@ -559,3 +588,137 @@ export async function clearSyncState(): Promise<void> {
   await tx.objectStore('syncState').delete('queue');
   await tx.done;
 }
+
+// === Этап 3.1: Пакетный импорт .apkg, media_queue и чекпоинты ===
+
+export async function saveApkgImportBatch(input: {
+  meta: MetaDocument;
+  notes: Note[];
+  cards: CardState[];
+}): Promise<void> {
+  const db = await getDb();
+  const tx = db.transaction(['meta', 'notes', 'cards'], 'readwrite');
+  await tx.objectStore('meta').put(
+    { ...input.meta, schemaVersion: SCHEMA_VERSION, updatedAt: Date.now() },
+    'current',
+  );
+  const noteStore = tx.objectStore('notes');
+  for (const note of input.notes) {
+    await noteStore.put(note);
+  }
+  const cardStore = tx.objectStore('cards');
+  for (const card of input.cards) {
+    await cardStore.put(card);
+  }
+  await tx.done;
+}
+
+export async function hasMediaBlob(sha256: string): Promise<boolean> {
+  const db = await getDb();
+  const key = await db.getKey('media', sha256);
+  return key !== undefined;
+}
+
+export async function getMediaRecord(
+  sha256: string,
+): Promise<{ ref: MediaRef; blob: Blob } | null> {
+  const db = await getDb();
+  const rec = await db.get('media', sha256);
+  return rec ?? null;
+}
+
+export async function saveMediaWithQueue(
+  entry: MediaIndexEntry,
+  blob: Blob,
+  enqueueUpload: boolean,
+): Promise<boolean> {
+  const db = await getDb();
+  const existing = await db.getKey('media', entry.sha256);
+  const tx = db.transaction(['media', 'media_queue'], 'readwrite');
+
+  if (existing === undefined) {
+    const ref: MediaRef = {
+      sha256: entry.sha256,
+      path: entry.path,
+      mimeType: entry.mimeType,
+      size: entry.size,
+      originalName: entry.originalNames[0] ?? `${entry.sha256}.${entry.ext}`,
+      createdAt: entry.createdAt,
+    };
+    await tx.objectStore('media').put({ ref, blob });
+  }
+
+  let queued = false;
+  if (enqueueUpload) {
+    const existingQueue = await tx.objectStore('media_queue').get(entry.sha256);
+    if (!existingQueue) {
+      const item: MediaQueueItem = {
+        sha256: entry.sha256,
+        path: entry.path,
+        ext: entry.ext,
+        mimeType: entry.mimeType,
+        size: entry.size,
+        status: 'pending',
+        retries: 0,
+        lastError: null,
+        updatedAt: Date.now(),
+      };
+      await tx.objectStore('media_queue').put(item);
+      queued = true;
+    }
+  }
+  await tx.done;
+  return queued;
+}
+
+export async function loadMediaQueue(): Promise<MediaQueueItem[]> {
+  const db = await getDb();
+  return db.getAll('media_queue');
+}
+
+export async function updateMediaQueueItems(items: MediaQueueItem[]): Promise<void> {
+  if (items.length === 0) return;
+  const db = await getDb();
+  const tx = db.transaction('media_queue', 'readwrite');
+  const store = tx.objectStore('media_queue');
+  for (const item of items) {
+    await store.put(item);
+  }
+  await tx.done;
+}
+
+export async function clearCommittedMediaQueue(): Promise<void> {
+  const db = await getDb();
+  const committed = await db.getAllKeysFromIndex('media_queue', 'by-status', 'committed');
+  if (committed.length === 0) return;
+  const tx = db.transaction('media_queue', 'readwrite');
+  for (const key of committed) {
+    await tx.objectStore('media_queue').delete(key);
+  }
+  await tx.done;
+}
+
+export async function getLocalMediaTotalBytes(): Promise<number> {
+  const db = await getDb();
+  const all = await db.getAll('media');
+  return all.reduce((sum, r) => sum + (r.ref.size || r.blob.size || 0), 0);
+}
+
+export async function saveImportCheckpoint(cp: ImportCheckpoint): Promise<void> {
+  const db = await getDb();
+  await db.put('import_checkpoints', cp);
+}
+
+export async function deleteImportCheckpoint(id: string): Promise<void> {
+  const db = await getDb();
+  await db.delete('import_checkpoints', id);
+}
+
+export async function loadLatestImportCheckpoint(): Promise<ImportCheckpoint | null> {
+  const db = await getDb();
+  const all = await db.getAll('import_checkpoints');
+  if (all.length === 0) return null;
+  all.sort((a, b) => b.updatedAt - a.updatedAt);
+  return all[0];
+}
+

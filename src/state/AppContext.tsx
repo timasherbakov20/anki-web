@@ -21,6 +21,7 @@ import {
   type CardState,
   type Deck,
   type FullBackupDocument,
+  type MediaIndexEntry,
   type MetaDocument,
   type Note,
   type NoteType,
@@ -37,6 +38,8 @@ import {
   type Tombstone,
   type UndoRecord,
 } from '../core';
+import { audioEngine } from '../audio/audioEngine';
+import { downloadMediaFromGitHub } from '../services/githubMediaSync';
 import {
   clearSyncState,
   commitReview,
@@ -53,6 +56,7 @@ import {
   replaceEntireSnapshot,
   resetToDemoCollection,
   revertUndo,
+  saveApkgImportBatch,
   saveDeckAndMeta,
   saveNoteAndCards,
   savePreSyncBackup,
@@ -146,6 +150,15 @@ interface AppContextValue {
     resolution: ConflictResolution,
     manualValue?: string,
   ) => Promise<void>;
+  // === Stage 3.1 APKG Import ===
+  applyApkgImportBatch: (batch: {
+    decks: Deck[];
+    noteTypes: NoteType[];
+    notes: Note[];
+    cards: CardState[];
+    mediaIndexEntries: MediaIndexEntry[];
+  }) => Promise<void>;
+  triggerSyncDirty: () => void;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
@@ -215,6 +228,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => {
     conflictsRef.current = conflicts;
   }, [conflicts]);
+
+  // Подключаем докачку отсутствующих медиафайлов из приватного репозитория GitHub (второе устройство)
+  useEffect(() => {
+    if (!syncConfig?.token || !syncConfig.owner || !syncConfig.repo) {
+      audioEngine.setRemoteMediaLoader(null);
+      return;
+    }
+    audioEngine.setRemoteMediaLoader(async (sha256: string) => {
+      const cfg = syncConfigRef.current;
+      const curMeta = snapshotRef.current?.meta;
+      if (!cfg?.token) return null;
+      const entry = curMeta?.mediaIndex?.[sha256];
+      const path = entry?.path ?? `media/${sha256.slice(0, 2)}/${sha256}.mp3`;
+      const mimeType = entry?.mimeType ?? 'audio/mpeg';
+      return downloadMediaFromGitHub(cfg, path, sha256, mimeType, (retryAtMs) => {
+        setRateLimitResetAt(retryAtMs);
+      });
+    });
+    return () => {
+      audioEngine.setRemoteMediaLoader(null);
+    };
+  }, [syncConfig?.owner, syncConfig?.repo, syncConfig?.branch, syncConfig?.token]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -1087,6 +1122,71 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [meta, notes, cards, getNoteType, saveNote, deleteNote, showToast, markDirty],
   );
 
+  const applyApkgImportBatch = useCallback(
+    async (batch: {
+      decks: Deck[];
+      noteTypes: NoteType[];
+      notes: Note[];
+      cards: CardState[];
+      mediaIndexEntries: MediaIndexEntry[];
+    }) => {
+      const currentMeta = snapshotRef.current?.meta;
+      if (!currentMeta) return;
+
+      const deckMap = new Map(currentMeta.decks.map((d) => [d.id, d]));
+      for (const d of batch.decks) deckMap.set(d.id, d);
+
+      const ntMap = new Map(currentMeta.noteTypes.map((nt) => [nt.id, nt]));
+      for (const nt of batch.noteTypes) ntMap.set(nt.id, nt);
+
+      const mediaIndex: Record<string, MediaIndexEntry> = {
+        ...(currentMeta.mediaIndex ?? {}),
+      };
+      for (const entry of batch.mediaIndexEntries) {
+        const prev = mediaIndex[entry.sha256];
+        mediaIndex[entry.sha256] = prev
+          ? {
+              ...prev,
+              originalNames: Array.from(
+                new Set([...prev.originalNames, ...entry.originalNames]),
+              ),
+            }
+          : entry;
+      }
+
+      const nextMeta: MetaDocument = {
+        ...currentMeta,
+        isDemoSeed: false,
+        decks: Array.from(deckMap.values()),
+        noteTypes: Array.from(ntMap.values()),
+        ...(Object.keys(mediaIndex).length > 0 ? { mediaIndex } : {}),
+        updatedAt: Date.now(),
+      };
+
+      await saveApkgImportBatch({
+        meta: nextMeta,
+        notes: batch.notes,
+        cards: batch.cards,
+      });
+
+      snapshotRef.current = {
+        ...snapshotRef.current!,
+        meta: nextMeta,
+        notes: [...snapshotRef.current!.notes, ...batch.notes],
+        cards: [...snapshotRef.current!.cards, ...batch.cards],
+      };
+
+      setMeta(nextMeta);
+      if (batch.notes.length > 0) {
+        setNotes((prev) => [...prev, ...batch.notes]);
+      }
+      if (batch.cards.length > 0) {
+        setCards((prev) => [...prev, ...batch.cards]);
+      }
+    },
+    [],
+  );
+
   const value = useMemo<AppContextValue>(
     () => ({
       ready,
@@ -1131,6 +1231,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       runSyncNow,
       resolveFirstConnect,
       resolveConflict,
+      applyApkgImportBatch,
+      triggerSyncDirty: markDirty,
     }),
     [
       ready,
@@ -1174,6 +1276,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       runSyncNow,
       resolveFirstConnect,
       resolveConflict,
+      applyApkgImportBatch,
+      markDirty,
     ],
   );
 

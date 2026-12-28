@@ -14,6 +14,7 @@ import {
   getDailyProgressForDeck,
   getStudyDay,
   getSubtreeDeckIds,
+  parseContentAddressedSha,
   pickNextCard,
   renderCardContent,
   sm2Scheduler,
@@ -21,9 +22,9 @@ import {
   type Rating,
 } from '../core';
 import { audioEngine } from '../audio/audioEngine';
+import { CardRichHtml } from '../components/CardRichHtml';
 import type { AppRoute } from '../hooks/useHashRoute';
 import { useApp } from '../state/AppContext';
-import { sanitizeCardHtml } from '../utils/sanitize';
 
 interface StudyScreenProps {
   deckId: string;
@@ -55,10 +56,15 @@ export const StudyScreen: React.FC<StudyScreenProps> = ({ deckId, onNavigate }) 
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const [nowTick, setNowTick] = useState(() => Date.now());
+  const [audioNotice, setAudioNotice] = useState<string | null>(null);
+  const lastAutoPlayedFrontRef = useRef<string | null>(null);
+  const lastAutoPlayedBackRef = useRef<string | null>(null);
 
   const deck = meta?.decks.find((d) => d.id === deckId);
   const rolloverHour = meta?.settings.rolloverHour ?? 4;
   const showKeyboardHints = meta?.settings.showKeyboardHints ?? true;
+  const autoPlayAudio = meta?.settings.autoPlayAudio ?? true;
+  const autoPlayAudioBack = meta?.settings.autoPlayAudioBack ?? false;
 
   // Periodic tick so learning steps become due naturally
   useEffect(() => {
@@ -126,7 +132,83 @@ export const StudyScreen: React.FC<StudyScreenProps> = ({ deckId, onNavigate }) 
     setCardShownAt(Date.now());
     setDragOffset({ x: 0, y: 0 });
     setMenuOpen(false);
+    setAudioNotice(null);
   }, [activeCard?.id]);
+
+  // Предзагрузка аудио для ближайших 2–3 карточек очереди изучения
+  useEffect(() => {
+    const upcoming = [
+      ...queue.learningDue,
+      ...queue.reviews,
+      ...queue.newCards,
+      ...queue.learningUpcoming,
+    ].slice(0, 4);
+    const refsToPreload: string[] = [];
+    for (const c of upcoming) {
+      const n = notes.find((note) => note.id === c.noteId);
+      const nt = n ? getNoteType(n.noteTypeId) : undefined;
+      if (!n || !nt) continue;
+      const r = renderCardContent(n, nt, c.templateOrdinal);
+      refsToPreload.push(...r.audioFront, ...r.audioBack);
+    }
+    if (refsToPreload.length > 0) {
+      audioEngine.preloadRefs(refsToPreload);
+    }
+  }, [queue, notes, getNoteType]);
+
+  const playCardSideAudio = useCallback(
+    async (side: 'front' | 'back', allowTtsFallback: boolean) => {
+      if (!rendered || !activeNote) return;
+      setAudioNotice(null);
+      const sideRefs = side === 'front' ? rendered.audioFront : rendered.audioBack;
+      const hasContentAddressed = sideRefs.some((r) => parseContentAddressedSha(r) !== null);
+
+      if (hasContentAddressed) {
+        const status = await audioEngine.playRefs(sideRefs);
+        if (status === 'offline_missing') {
+          setAudioNotice('Аудио недоступно офлайн');
+          if (allowTtsFallback) showToast('Аудио недоступно офлайн');
+        } else if (status === 'not_found') {
+          setAudioNotice('Аудиофайл не найден');
+          if (allowTtsFallback) showToast('Аудиофайл не найден');
+        }
+        return;
+      }
+
+      if (!allowTtsFallback) return;
+
+      const textSource = rendered.isCloze
+        ? stripHtml(revealed ? rendered.backHtml : rendered.frontHtml.replace(/\[[^\]]*\]/g, ''))
+        : stripHtml(revealed ? rendered.backHtml : rendered.frontHtml);
+      const hasCyrillic = /[а-яА-ЯёЁ]/.test(textSource);
+      const ok = audioEngine.speakFallback(textSource, hasCyrillic ? 'ru-RU' : 'en-US');
+      if (!ok) {
+        showToast('Аудио недоступно на этом устройстве');
+      }
+    },
+    [rendered, activeNote, revealed, showToast],
+  );
+
+  // Автовоспроизведение лицевой стороны при смене карточки (только для реального аудио [sound:sha256:...])
+  useEffect(() => {
+    if (!activeCard || !rendered || !autoPlayAudio) return;
+    if (lastAutoPlayedFrontRef.current === activeCard.id) return;
+    const hasAudio = rendered.audioFront.some((r) => parseContentAddressedSha(r) !== null);
+    if (!hasAudio) return;
+    lastAutoPlayedFrontRef.current = activeCard.id;
+    void playCardSideAudio('front', false);
+  }, [activeCard, rendered, autoPlayAudio, playCardSideAudio]);
+
+  // Автовоспроизведение обратной стороны при показе ответа
+  useEffect(() => {
+    if (!activeCard || !rendered || !revealed || !autoPlayAudioBack) return;
+    const key = `${activeCard.id}:back`;
+    if (lastAutoPlayedBackRef.current === key) return;
+    const hasAudio = rendered.audioBack.some((r) => parseContentAddressedSha(r) !== null);
+    if (!hasAudio) return;
+    lastAutoPlayedBackRef.current = key;
+    void playCardSideAudio('back', false);
+  }, [activeCard, rendered, revealed, autoPlayAudioBack, playCardSideAudio]);
 
   const handleReveal = useCallback(() => {
     audioEngine.unlock();
@@ -137,6 +219,7 @@ export const StudyScreen: React.FC<StudyScreenProps> = ({ deckId, onNavigate }) 
     async (rating: Rating) => {
       if (!activeCard || !revealed) return;
       audioEngine.unlock();
+      audioEngine.stop();
       const elapsed = Math.max(0, Date.now() - cardShownAt);
       setRevealed(false);
       await reviewCard(activeCard, rating, elapsed);
@@ -146,17 +229,13 @@ export const StudyScreen: React.FC<StudyScreenProps> = ({ deckId, onNavigate }) 
   );
 
   const handlePlayAudio = useCallback(() => {
-    if (!rendered || !activeNote) return;
     audioEngine.unlock();
-    const textSource = rendered.isCloze
-      ? stripHtml(revealed ? rendered.backHtml : rendered.frontHtml.replace(/\[[^\]]*\]/g, ''))
-      : stripHtml(revealed ? rendered.backHtml : rendered.frontHtml);
-    const hasCyrillic = /[а-яА-ЯёЁ]/.test(textSource);
-    const ok = audioEngine.speakFallback(textSource, hasCyrillic ? 'ru-RU' : 'en-US');
-    if (!ok) {
-      showToast('Аудио недоступно на этом устройстве');
-    }
-  }, [rendered, activeNote, revealed, showToast]);
+    const targetSide =
+      revealed && rendered?.audioBack.some((r) => parseContentAddressedSha(r) !== null)
+        ? 'back'
+        : 'front';
+    void playCardSideAudio(targetSide, true);
+  }, [revealed, rendered, playCardSideAudio]);
 
   const handleUndo = useCallback(async () => {
     const undone = await undoLast();
@@ -559,7 +638,23 @@ export const StudyScreen: React.FC<StudyScreenProps> = ({ deckId, onNavigate }) 
                 </div>
               )}
 
-              <div
+              {audioNotice && (
+                <div
+                  role="status"
+                  style={{
+                    fontSize: 12,
+                    fontWeight: 600,
+                    color: 'var(--srs-learning)',
+                    backgroundColor: 'var(--srs-learning-soft)',
+                    padding: '4px 10px',
+                    borderRadius: 8,
+                  }}
+                >
+                  {audioNotice}
+                </div>
+              )}
+
+              <CardRichHtml
                 className="card-content"
                 style={{
                   fontSize: 'clamp(1.35rem, 3.2vw, 1.9rem)',
@@ -568,9 +663,7 @@ export const StudyScreen: React.FC<StudyScreenProps> = ({ deckId, onNavigate }) 
                   color: 'var(--text-primary)',
                   maxWidth: '34ch',
                 }}
-                dangerouslySetInnerHTML={{
-                  __html: sanitizeCardHtml(rendered.isCloze && revealed ? rendered.backHtml : rendered.frontHtml),
-                }}
+                html={rendered.isCloze && revealed ? rendered.backHtml : rendered.frontHtml}
               />
 
               {revealed && (
@@ -581,7 +674,7 @@ export const StudyScreen: React.FC<StudyScreenProps> = ({ deckId, onNavigate }) 
                   />
 
                   {!rendered.isCloze && (
-                    <div
+                    <CardRichHtml
                       className="card-content animate-in"
                       style={{
                         fontSize: 'clamp(1.2rem, 2.6vw, 1.55rem)',
@@ -589,31 +682,31 @@ export const StudyScreen: React.FC<StudyScreenProps> = ({ deckId, onNavigate }) 
                         color: 'var(--accent)',
                         maxWidth: '38ch',
                       }}
-                      dangerouslySetInnerHTML={{ __html: sanitizeCardHtml(rendered.backHtml) }}
+                      html={rendered.backHtml}
                     />
                   )}
 
                   {rendered.extraHtml && (
-                    <div
+                    <CardRichHtml
                       className="card-content animate-in"
                       style={{
                         fontSize: 15,
                         color: 'var(--text-secondary)',
                         maxWidth: '48ch',
                       }}
-                      dangerouslySetInnerHTML={{ __html: sanitizeCardHtml(rendered.extraHtml) }}
+                      html={rendered.extraHtml}
                     />
                   )}
 
                   {rendered.noteHtml && (
-                    <div
+                    <CardRichHtml
                       className="card-content animate-in"
                       style={{
                         fontSize: 13,
                         color: 'var(--text-muted)',
                         maxWidth: '48ch',
                       }}
-                      dangerouslySetInnerHTML={{ __html: sanitizeCardHtml(rendered.noteHtml) }}
+                      html={rendered.noteHtml}
                     />
                   )}
                 </>
