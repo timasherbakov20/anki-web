@@ -1,6 +1,7 @@
 import React from 'react';
 import { Download, RotateCw } from 'lucide-react';
 import { exportFullBackup } from '../storage';
+import { recordDiagnosticError } from '../services/diagnostics';
 
 interface ErrorBoundaryState {
   hasError: boolean;
@@ -29,8 +30,16 @@ export class ErrorBoundary extends React.Component<
     };
   }
 
-  componentDidCatch(_error: Error, _info: React.ErrorInfo): void {
-    // Ошибка уже отображается пользователю в запасном экране
+  componentDidCatch(error: Error, info: React.ErrorInfo): void {
+    const firstComponent = info.componentStack
+      ?.split('\n')
+      .map((l) => l.trim())
+      .find(Boolean);
+    void recordDiagnosticError({
+      stage: 'app',
+      message: error?.message || 'Непредвиденная ошибка интерфейса.',
+      details: firstComponent,
+    });
   }
 
   private handleReload = () => {

@@ -12,6 +12,7 @@ import { useApp } from '../state/AppContext';
 import { PWAInstallButton } from '../components/PWAInstallButton';
 import { GitHubSyncSection } from '../components/GitHubSyncSection';
 import { ApkgImportSection } from '../components/ApkgImportSection';
+import { DiagnosticsSection } from '../components/DiagnosticsSection';
 
 export const SettingsScreen: React.FC<{
   onOpenConflicts?: () => void;
@@ -603,6 +604,9 @@ export const SettingsScreen: React.FC<{
           </div>
         )}
       </section>
+
+      {/* Built-in Diagnostics: Local Error Log */}
+      <DiagnosticsSection appVersion={appVersion} onNotify={showToast} />
 
       {/* Stage 3.2: App Version & Safe SW Update Check */}
       <section className="surface-card" style={{ padding: 20, display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>

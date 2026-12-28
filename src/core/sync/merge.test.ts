@@ -268,3 +268,52 @@ test('threeWayMergeSnapshots merges meta pinnedDeckIds and preserves collectionI
   assert.equal(result.merged.meta.decks.length, 3);
   assert.equal(result.merged.meta.collectionId, 'col-1');
 });
+
+test('sharding handles 4500 notes cleanly and offloads large mediaIndex to data/media_index.json', () => {
+  const manyNotes: Note[] = Array.from({ length: 4500 }, (_, i) =>
+    makeNote({
+      id: `n_${i}`,
+      fields: {
+        Front: `English word ${i}`,
+        Back: `Перевод слова номер ${i}`,
+      },
+    }),
+  );
+
+  const mediaIndex: Record<string, { sha256: string; path: string; ext: string; mimeType: string; size: number; originalNames: string[]; createdAt: number }> = {};
+  for (let i = 0; i < 65; i++) {
+    const sha = i.toString(16).padStart(64, '0');
+    mediaIndex[sha] = {
+      sha256: sha,
+      path: `media/${sha.slice(0, 2)}/${sha}.mp3`,
+      ext: 'mp3',
+      mimeType: 'audio/mpeg',
+      size: 1024,
+      originalNames: ['1', '2', '3', '4', '5', '6', '7'],
+      createdAt: 1000,
+    };
+  }
+
+  const startMs = Date.now();
+  const { files, metaWithShards } = buildSyncFilesMap({
+    meta: makeMeta({ mediaIndex }),
+    notes: manyNotes,
+    cards: [],
+    revlog: [],
+    tombstones: [],
+  });
+  const elapsedMs = Date.now() - startMs;
+
+  assert.ok(elapsedMs < 3000, `sharding took too long: ${elapsedMs}ms`);
+  assert.ok((metaWithShards.shards?.d1?.length ?? 0) >= 1);
+  assert.ok('data/media_index.json' in files, 'expected mediaIndex to be offloaded');
+  const fileMeta = JSON.parse(files['data/meta.json']) as MetaDocument;
+  assert.equal(Object.keys(fileMeta.mediaIndex ?? {}).length, 0);
+
+  const parsed = parseSyncFilesMap(files);
+  assert.equal(parsed.notes.length, 4500);
+  assert.equal(Object.keys(parsed.meta.mediaIndex ?? {}).length, 65);
+  const sampleKey = (0).toString(16).padStart(64, '0');
+  assert.equal(parsed.meta.mediaIndex?.[sampleKey]?.originalNames.length, 5);
+});
+

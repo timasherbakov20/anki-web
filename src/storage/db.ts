@@ -766,4 +766,60 @@ export async function setExternalCache<T>(
   }
 }
 
+// === Диагностический журнал ошибок (последние 50 записей, секреты маскируются до сохранения) ===
 
+export async function loadDiagnosticLogs<T>(): Promise<T[]> {
+  try {
+    const db = await getDb();
+    const raw = (await db.get('syncState', 'diag_logs')) as T[] | undefined;
+    return Array.isArray(raw) ? raw : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function saveDiagnosticLogs<T>(entries: T[]): Promise<void> {
+  try {
+    const db = await getDb();
+    await db.put('syncState', entries, 'diag_logs');
+  } catch {
+    // Не падаем при ошибке квоты
+  }
+}
+
+export async function clearDiagnosticLogs(): Promise<void> {
+  try {
+    const db = await getDb();
+    await db.delete('syncState', 'diag_logs');
+  } catch {
+    // ignore
+  }
+}
+
+// === Откат частично записанного импорта .apkg (защита от полуразбитых колод при отмене/ошибке) ===
+
+export async function rollbackApkgImportRecords(input: {
+  meta: MetaDocument;
+  noteIds: string[];
+  cardIds: string[];
+  checkpointId?: string;
+}): Promise<void> {
+  const db = await getDb();
+  const tx = db.transaction(['meta', 'notes', 'cards', 'import_checkpoints'], 'readwrite');
+  await tx.objectStore('meta').put(
+    { ...input.meta, schemaVersion: SCHEMA_VERSION, updatedAt: Date.now() },
+    'current',
+  );
+  const noteStore = tx.objectStore('notes');
+  for (const nid of input.noteIds) {
+    await noteStore.delete(nid);
+  }
+  const cardStore = tx.objectStore('cards');
+  for (const cid of input.cardIds) {
+    await cardStore.delete(cid);
+  }
+  if (input.checkpointId) {
+    await tx.objectStore('import_checkpoints').delete(input.checkpointId);
+  }
+  await tx.done;
+}

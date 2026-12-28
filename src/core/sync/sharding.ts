@@ -28,9 +28,13 @@ export interface SerializedFile {
   content: string;
 }
 
+const MEDIA_INDEX_PATH = `${SYNC_DATA_PREFIX}/media_index.json`;
+const META_INLINE_MEDIA_LIMIT = 50;
+
 /**
  * Разбивает заметки колоды на 1 файл `data/decks/{deckId}.json`
  * либо на шарды `data/decks/{deckId}/p000.json`, `p001.json`, ... при размере > maxBytes (по умолчанию 500 КБ).
+ * Работает за O(N) по числу заметок (критично для колод 4000+ записей на iPhone).
  */
 export function serializeDeckShards(
   deckId: string,
@@ -39,34 +43,53 @@ export function serializeDeckShards(
   maxBytes = DECK_SHARD_MAX_BYTES,
 ): SerializedFile[] {
   const sorted = notes.slice().sort((a, b) => a.id.localeCompare(b.id));
-  const singleDoc: DeckNotesDocument = {
-    schemaVersion: SCHEMA_VERSION,
-    deckId,
-    notes: sorted,
-    updatedAt,
-  };
-  const singleContent = JSON.stringify(singleDoc, null, 2);
-  if (byteLengthUtf8(singleContent) <= maxBytes || sorted.length <= 1) {
-    return [{ path: `${SYNC_DATA_PREFIX}/decks/${deckId}.json`, content: singleContent }];
+  if (sorted.length === 0) {
+    const emptyDoc: DeckNotesDocument = {
+      schemaVersion: SCHEMA_VERSION,
+      deckId,
+      notes: [],
+      updatedAt,
+    };
+    return [{ path: `${SYNC_DATA_PREFIX}/decks/${deckId}.json`, content: JSON.stringify(emptyDoc) }];
+  }
+
+  // Оценка оверхеда JSON-обёртки и сериализация каждой заметки ровно 1 раз
+  const headerOverhead = byteLengthUtf8(
+    JSON.stringify({ schemaVersion: SCHEMA_VERSION, deckId, notes: [], updatedAt }, null, 2),
+  );
+  const noteStrings = sorted.map((n) => JSON.stringify(n, null, 2));
+  const noteSizes = noteStrings.map((s) => byteLengthUtf8(s) + 8); // запятая и отступ
+
+  let totalEstimated = headerOverhead;
+  for (const s of noteSizes) totalEstimated += s;
+
+  if (totalEstimated <= maxBytes || sorted.length <= 1) {
+    const singleDoc: DeckNotesDocument = {
+      schemaVersion: SCHEMA_VERSION,
+      deckId,
+      notes: sorted,
+      updatedAt,
+    };
+    const singleContent = JSON.stringify(singleDoc, null, 2);
+    if (byteLengthUtf8(singleContent) <= maxBytes || sorted.length <= 1) {
+      return [{ path: `${SYNC_DATA_PREFIX}/decks/${deckId}.json`, content: singleContent }];
+    }
   }
 
   const chunks: Note[][] = [];
   let current: Note[] = [];
+  let currentBytes = headerOverhead;
 
-  for (const note of sorted) {
-    const candidate = [...current, note];
-    const candidateDoc: DeckNotesDocument = {
-      schemaVersion: SCHEMA_VERSION,
-      deckId,
-      notes: candidate,
-      updatedAt,
-    };
-    const size = byteLengthUtf8(JSON.stringify(candidateDoc, null, 2));
-    if (current.length > 0 && size > maxBytes) {
+  for (let i = 0; i < sorted.length; i++) {
+    const note = sorted[i];
+    const size = noteSizes[i];
+    if (current.length > 0 && currentBytes + size > maxBytes) {
       chunks.push(current);
       current = [note];
+      currentBytes = headerOverhead + size;
     } else {
-      current = candidate;
+      current.push(note);
+      currentBytes += size;
     }
   }
   if (current.length > 0) {
@@ -91,6 +114,7 @@ export function serializeDeckShards(
 /**
  * Сериализует весь снимок коллекции в шардированные JSON-файлы репозитория GitHub
  * и возвращает обновлённую карту `meta.shards`.
+ * Большой `mediaIndex` (>50 записей) выносится в `data/media_index.json`, чтобы `meta.json` оставался лёгким.
  */
 export function buildSyncFilesMap(
   snapshot: RepositoryDataSnapshot,
@@ -160,19 +184,59 @@ export function buildSyncFilesMap(
   };
   files[`${SYNC_DATA_PREFIX}/tombstones.json`] = JSON.stringify(tombsDoc, null, 2);
 
-  // Meta с обновлёнными shards
-  const metaWithShards: MetaDocument = {
+  // Нормализация и вынос большого mediaIndex из meta.json
+  const rawMediaIndex = snapshot.meta.mediaIndex ?? {};
+  const mediaKeys = Object.keys(rawMediaIndex).sort();
+  const compactMediaIndex: NonNullable<MetaDocument['mediaIndex']> = {};
+  for (const key of mediaKeys) {
+    const entry = rawMediaIndex[key];
+    compactMediaIndex[key] = {
+      ...entry,
+      originalNames: (entry.originalNames ?? []).slice(0, 5),
+    };
+  }
+  const externalizeMediaIndex = mediaKeys.length > META_INLINE_MEDIA_LIMIT;
+
+  if (externalizeMediaIndex) {
+    files[MEDIA_INDEX_PATH] = JSON.stringify(
+      {
+        schemaVersion: SCHEMA_VERSION,
+        items: compactMediaIndex,
+        updatedAt: now,
+      },
+      null,
+      2,
+    );
+  }
+
+  // Meta с обновлёнными shards (в памяти сохраняем полный mediaIndex, в файле meta.json выносим большой индекс наружу)
+  const metaForFile: MetaDocument = {
     ...snapshot.meta,
     schemaVersion: SCHEMA_VERSION,
     shards,
   };
-  files[`${SYNC_DATA_PREFIX}/meta.json`] = JSON.stringify(metaWithShards, null, 2);
+  if (externalizeMediaIndex) {
+    delete metaForFile.mediaIndex;
+  } else if (mediaKeys.length > 0) {
+    metaForFile.mediaIndex = compactMediaIndex;
+  } else {
+    delete metaForFile.mediaIndex;
+  }
+  files[`${SYNC_DATA_PREFIX}/meta.json`] = JSON.stringify(metaForFile, null, 2);
+
+  const metaWithShards: MetaDocument = {
+    ...snapshot.meta,
+    schemaVersion: SCHEMA_VERSION,
+    shards,
+    ...(mediaKeys.length > 0 ? { mediaIndex: compactMediaIndex } : {}),
+  };
 
   return { files, metaWithShards };
 }
 
 /**
  * Восстанавливает RepositoryDataSnapshot из карты JSON-файлов `data/**`.
+ * Поддерживает и встроенный `meta.mediaIndex`, и вынесенный `data/media_index.json`.
  */
 export function parseSyncFilesMap(files: Record<string, string>): RepositoryDataSnapshot {
   const metaRaw = files[`${SYNC_DATA_PREFIX}/meta.json`];
@@ -185,6 +249,9 @@ export function parseSyncFilesMap(files: Record<string, string>): RepositoryData
   const cardsById = new Map<string, CardState>();
   const revlogById = new Map<string, RevlogEntry>();
   const tombstonesByKey = new Map<string, Tombstone>();
+  const mergedMediaIndex: NonNullable<MetaDocument['mediaIndex']> = {
+    ...(meta.mediaIndex ?? {}),
+  };
 
   for (const [path, raw] of Object.entries(files)) {
     if (!path.startsWith(`${SYNC_DATA_PREFIX}/`) || !path.endsWith('.json')) continue;
@@ -214,11 +281,21 @@ export function parseSyncFilesMap(files: Record<string, string>): RepositoryData
           tombstonesByKey.set(key, item);
         }
       }
+    } else if (path === MEDIA_INDEX_PATH) {
+      const doc = JSON.parse(raw) as { items?: MetaDocument['mediaIndex'] };
+      for (const [sha, entry] of Object.entries(doc.items ?? {})) {
+        if (!mergedMediaIndex[sha]) {
+          mergedMediaIndex[sha] = entry;
+        }
+      }
     }
   }
 
   return {
-    meta,
+    meta:
+      Object.keys(mergedMediaIndex).length > 0
+        ? { ...meta, mediaIndex: mergedMediaIndex }
+        : meta,
     notes: Array.from(notesById.values()),
     cards: Array.from(cardsById.values()),
     revlog: Array.from(revlogById.values()).sort(

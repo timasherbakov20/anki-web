@@ -1,5 +1,11 @@
-import type { MediaQueueItem, SyncConfig } from '../core';
+import {
+  base64ToBytes,
+  bytesToBase64,
+  type MediaQueueItem,
+  type SyncConfig,
+} from '../core';
 import { getMediaBlob, saveMediaBlob, updateMediaQueueItems } from '../storage';
+import { recordDiagnosticError } from './diagnostics';
 import { GitHubSyncError, getRemoteHeadCommit } from './githubSync';
 
 const API_BASE = 'https://api.github.com';
@@ -62,13 +68,7 @@ function parseRetryAfterMs(response: Response): number | null {
 
 async function blobToBase64(blob: Blob): Promise<string> {
   const buffer = await blob.arrayBuffer();
-  const bytes = new Uint8Array(buffer);
-  const chunkSize = 0x8000;
-  let binary = '';
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-  }
-  return btoa(binary);
+  return bytesToBase64(new Uint8Array(buffer));
 }
 
 async function runWithConcurrency<T>(
@@ -117,6 +117,12 @@ async function mediaJsonRequest<T>(
       if (err instanceof DOMException && err.name === 'AbortError') {
         throw err;
       }
+      void recordDiagnosticError({
+        stage: 'media',
+        url,
+        message: 'Нет связи с GitHub API при работе с медиа.',
+        details: err instanceof Error ? err.message : String(err),
+      });
       throw new GitHubSyncError(
         'network',
         'Нет связи с GitHub API. Очередь медиа сохранена и продолжится при появлении сети.',
@@ -129,6 +135,12 @@ async function mediaJsonRequest<T>(
 
     const status = response.status;
     if (status === 401) {
+      void recordDiagnosticError({
+        stage: 'media',
+        status,
+        url,
+        message: 'Неверный или истёкший токен GitHub (401) при работе с медиа.',
+      });
       throw new GitHubSyncError(
         'unauthorized',
         'Неверный или истёкший токен GitHub (401).',
@@ -144,6 +156,12 @@ async function mediaJsonRequest<T>(
         await sleep(Math.max(400, waitMs));
         continue;
       }
+      void recordDiagnosticError({
+        stage: 'media',
+        status,
+        url,
+        message: 'Превышен лимит запросов GitHub API при выгрузке медиа.',
+      });
       throw new GitHubSyncError(
         'rate_limit',
         'Превышен лимит запросов GitHub API при выгрузке медиа. Нажмите «Продолжить» чуть позже.',
@@ -151,6 +169,12 @@ async function mediaJsonRequest<T>(
       );
     }
     if (status === 403) {
+      void recordDiagnosticError({
+        stage: 'media',
+        status,
+        url,
+        message: 'Недостаточно прав токена для записи в media/ (403).',
+      });
       throw new GitHubSyncError(
         'forbidden',
         'Недостаточно прав токена для записи в media/ (403). Проверьте Contents: Read and write.',
@@ -164,6 +188,12 @@ async function mediaJsonRequest<T>(
         { status },
       );
     }
+    void recordDiagnosticError({
+      stage: 'media',
+      status,
+      url,
+      message: `Ошибка выгрузки медиа (${status}).`,
+    });
     throw new GitHubSyncError(
       'unknown',
       `Ошибка выгрузки медиа (${status}).`,
@@ -216,6 +246,14 @@ export async function fetchRemoteMediaTreeInfo(
     if (match) {
       existingHashes.add(match[1].toLowerCase());
     }
+  }
+
+  if (tree.truncated) {
+    void recordDiagnosticError({
+      stage: 'media',
+      url: `${API_BASE}${base}/git/trees/${remoteTreeSha}?recursive=1`,
+      message: 'Дерево медиафайлов GitHub усечено (truncated=true); часть дубликатов могла не определиться заранее.',
+    });
   }
 
   return {
@@ -465,6 +503,8 @@ export async function processMediaUploadQueue(
 /**
  * Докачивает отсутствующий медиафайл из приватного репозитория GitHub на втором устройстве
  * и кэширует его в локальном IndexedDB.
+ * Использует `Accept: application/vnd.github.raw` (поддерживает файлы >1 МБ),
+ * с повторами по `Retry-After` и запасным переходом на Git Blob API (если передан `gitBlobSha`).
  */
 export async function downloadMediaFromGitHub(
   config: Pick<SyncConfig, 'owner' | 'repo' | 'branch' | 'token'>,
@@ -472,6 +512,7 @@ export async function downloadMediaFromGitHub(
   sha256: string,
   mimeType: string,
   onRateLimit?: (retryAtMs: number) => void,
+  gitBlobSha?: string,
 ): Promise<Blob | null> {
   if (!repoPath.startsWith('media/') || repoPath.includes('..')) {
     return null;
@@ -480,30 +521,111 @@ export async function downloadMediaFromGitHub(
   const base = repoBasePath(config);
   const url = `${API_BASE}${base}/contents/${encodeRepoPath(repoPath)}?ref=${encodeURIComponent(config.branch.trim())}`;
 
-  let response: Response;
-  try {
-    response = await fetch(url, {
-      method: 'GET',
-      headers: {
-        Accept: 'application/vnd.github.raw',
-        Authorization: `Bearer ${config.token.trim()}`,
-        'X-GitHub-Api-Version': '2022-11-28',
-      },
-    });
-  } catch {
+  let rawBytes: Uint8Array | null = null;
+
+  for (let attempt = 0; attempt <= 2; attempt++) {
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: 'GET',
+        headers: {
+          Accept: 'application/vnd.github.raw',
+          Authorization: `Bearer ${config.token.trim()}`,
+          'X-GitHub-Api-Version': '2022-11-28',
+        },
+      });
+    } catch (err) {
+      void recordDiagnosticError({
+        stage: 'media',
+        url,
+        message: 'Сетевая ошибка при скачивании медиафайла.',
+        details: err instanceof Error ? err.message : String(err),
+      });
+      if (attempt < 2) {
+        await sleep(500 * Math.pow(2, attempt));
+        continue;
+      }
+      return null;
+    }
+
+    if (response.status === 429 || (response.status === 403 && parseRetryAfterMs(response) !== null)) {
+      const retryAtMs =
+        parseRetryAfterMs(response) ?? Date.now() + Math.min(15_000, 1000 * Math.pow(2, attempt));
+      onRateLimit?.(retryAtMs);
+      const waitMs = retryAtMs - Date.now();
+      if (attempt < 2 && waitMs <= 10_000) {
+        await sleep(Math.max(400, waitMs));
+        continue;
+      }
+      void recordDiagnosticError({
+        stage: 'media',
+        status: response.status,
+        url,
+        message: 'Превышен лимит GitHub API при скачивании медиа.',
+      });
+      return null;
+    }
+
+    if (!response.ok) {
+      if (gitBlobSha) {
+        break; // Переходим к fallback на Git Blob API
+      }
+      void recordDiagnosticError({
+        stage: 'media',
+        status: response.status,
+        url,
+        message: `Не удалось скачать медиафайл (${response.status}).`,
+      });
+      return null;
+    }
+
+    const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
+    // Защита от подмены бинарного файла ответом JSON с ошибкой
+    if (contentType.includes('application/json') && !mimeType.includes('json')) {
+      if (gitBlobSha) {
+        break;
+      }
+      void recordDiagnosticError({
+        stage: 'media',
+        status: response.status,
+        url,
+        message: `Вместо медиафайла получен неожиданный Content-Type: ${contentType}.`,
+      });
+      return null;
+    }
+
+    const buf = await response.arrayBuffer();
+    if (buf.byteLength > 0) {
+      rawBytes = new Uint8Array(buf);
+      break;
+    }
+    if (gitBlobSha) break;
     return null;
   }
 
-  if (response.status === 429 || response.status === 403) {
-    const retry = parseRetryAfterMs(response);
-    if (retry) onRateLimit?.(retry);
+  // Fallback: Git Blob API (обходит ограничения Contents API на файлы >1 МБ)
+  if (!rawBytes && gitBlobSha) {
+    try {
+      const blobResp = await mediaJsonRequest<{ content: string; encoding: string }>(
+        config,
+        `${base}/git/blobs/${encodeSegment(gitBlobSha)}`,
+        { onRateLimit },
+      );
+      if (blobResp.encoding === 'base64' && blobResp.content) {
+        rawBytes = base64ToBytes(blobResp.content);
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  if (!rawBytes || rawBytes.byteLength === 0) {
     return null;
   }
 
-  if (!response.ok) return null;
-
-  const rawBuf = await response.arrayBuffer();
-  const blob = new Blob([rawBuf], { type: mimeType || 'application/octet-stream' });
+  const blob = new Blob([new Uint8Array(rawBytes)], {
+    type: mimeType || 'application/octet-stream',
+  });
 
   await saveMediaBlob(
     {
@@ -519,3 +641,4 @@ export async function downloadMediaFromGitHub(
 
   return blob;
 }
+

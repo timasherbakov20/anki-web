@@ -40,6 +40,7 @@ export interface ApkgImportOptions {
   rolloverHour: number;
   maxNewOrder: number;
   baseUrl: string;
+  wasmBinary?: ArrayBuffer;
 }
 
 export interface ApkgImportBatchPayload {
@@ -69,6 +70,7 @@ export type ApkgWorkerRequest =
       file: File;
       existingNoteGuids: string[];
       baseUrl: string;
+      wasmBinary?: ArrayBuffer;
     }
   | {
       type: 'import';

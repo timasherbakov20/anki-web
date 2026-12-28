@@ -70,3 +70,54 @@ test('basic_reversed generates two cards and extracts audio refs', () => {
   assert.equal(backward.backHtml, 'ubiquitous');
   assert.equal(backward.isReversed, true);
 });
+
+test('templates support {{#Field}}, {{^Field}}, {{FrontSide}}, modifiers, and strip dangling tags', () => {
+  const customType = {
+    id: 'nt-custom-adv',
+    name: 'Advanced',
+    kind: 'basic' as const,
+    fields: ['Word', 'Hint', 'Note', 'Reading'],
+    templates: [
+      {
+        ordinal: 0,
+        name: 'Card 1',
+        front:
+          '{{Word}}{{#Hint}} ({{hint:Hint}}){{/Hint}}{{^Note}} [без заметки]{{/Note}} {{unknown:Missing}} {{AlsoMissing}}',
+        back:
+          '{{FrontSide}}<hr>{{text:Word}} · {{type:Word}} · {{furigana:Reading}} · {{kanji:Reading}} · {{kana:Reading}}',
+      },
+    ],
+    createdAt: 1,
+    updatedAt: 1,
+  };
+
+  const note: Note = {
+    id: 'n3',
+    deckId: 'd1',
+    noteTypeId: customType.id,
+    fields: {
+      Word: '<b>猫</b>',
+      Hint: 'домашний питомец',
+      Note: '',
+      Reading: '日本[にほん]',
+    },
+    fieldUpdatedAt: { Word: 1, Hint: 1, Note: 1, Reading: 1 },
+    tags: [],
+    createdAt: 1,
+    updatedAt: 1,
+  };
+
+  const rendered = renderCardContent(note, customType, 0);
+  assert.ok(rendered.frontHtml.includes('<b>猫</b>'));
+  assert.ok(rendered.frontHtml.includes('домашний питомец'));
+  assert.ok(rendered.frontHtml.includes('[без заметки]'));
+  assert.ok(!rendered.frontHtml.includes('{{'));
+  assert.ok(!rendered.frontHtml.includes('}}'));
+
+  assert.ok(rendered.backHtml.includes('<ruby>日本<rt>にほん</rt></ruby>'));
+  assert.ok(rendered.backHtml.includes('· 日本 ·'));
+  assert.ok(rendered.backHtml.includes('· にほん'));
+  assert.ok(!rendered.backHtml.includes('{{FrontSide}}'));
+  assert.ok(!rendered.backHtml.includes('{{'));
+});
+

@@ -25,6 +25,8 @@ import {
 import type { AppRoute } from '../hooks/useHashRoute';
 import { useApp } from '../state/AppContext';
 import { useMediaUpload } from '../state/MediaUploadContext';
+import { loadSqlWasmBinary } from '../utils/sqlWasm';
+import { recordDiagnosticError } from '../services/diagnostics';
 
 interface ApkgImportSectionProps {
   onNavigate?: (next: AppRoute) => void;
@@ -54,6 +56,7 @@ export const ApkgImportSection: React.FC<ApkgImportSectionProps> = ({
     cards,
     syncConfig,
     applyApkgImportBatch,
+    rollbackApkgImport,
     triggerSyncDirty,
     showToast,
   } = useApp();
@@ -61,6 +64,7 @@ export const ApkgImportSection: React.FC<ApkgImportSectionProps> = ({
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const workerRef = useRef<Worker | null>(null);
+  const cancelImportRef = useRef<(() => Promise<void>) | null>(null);
 
   const [step, setStep] = useState<WizardStep>(() => (stats.pending > 0 ? 3 : 1));
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
@@ -130,15 +134,29 @@ export const ApkgImportSection: React.FC<ApkgImportSectionProps> = ({
     return worker;
   };
 
-  const analyzeApkgFile = (file: File) => {
+  const analyzeApkgFile = async (file: File) => {
     setSelectedFile(file);
     setAnalysis(null);
     setError(null);
     setImportSummary(null);
     setStep(1);
     setAnalyzing(true);
-    setStageMessage('Запуск анализа в Web Worker…');
+    setStageMessage('Загрузка движка SQLite…');
     setStagePercent(5);
+
+    let wasmBinary: ArrayBuffer;
+    try {
+      wasmBinary = await loadSqlWasmBinary();
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Не удалось загрузить движок SQLite (sql-wasm.wasm).';
+      setAnalyzing(false);
+      setError(msg);
+      return;
+    }
+
+    setStageMessage('Запуск анализа в Web Worker…');
+    setStagePercent(12);
 
     const worker = createWorker();
     worker.onmessage = (ev: MessageEvent<ApkgWorkerResponse>) => {
@@ -156,12 +174,15 @@ export const ApkgImportSection: React.FC<ApkgImportSectionProps> = ({
       } else if (msg.type === 'error') {
         setAnalyzing(false);
         setError(msg.message);
+        void recordDiagnosticError({ stage: 'apkg', message: `Анализ .apkg: ${msg.message}` });
         terminateWorker();
       }
     };
     worker.onerror = (ev) => {
+      const msg = ev.message || 'Ошибка Web Worker при разборе .apkg.';
       setAnalyzing(false);
-      setError(ev.message || 'Ошибка Web Worker при разборе .apkg.');
+      setError(msg);
+      void recordDiagnosticError({ stage: 'apkg', message: msg });
       terminateWorker();
     };
 
@@ -170,22 +191,23 @@ export const ApkgImportSection: React.FC<ApkgImportSectionProps> = ({
       file,
       existingNoteGuids,
       baseUrl: import.meta.env.BASE_URL || './',
+      wasmBinary,
     };
-    worker.postMessage(req);
+    worker.postMessage(req, [wasmBinary]);
   };
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    analyzeApkgFile(file);
+    void analyzeApkgFile(file);
   };
 
   const lastExternalTokenRef = useRef<number | null>(null);
   useEffect(() => {
     if (externalFile && externalFile.token !== lastExternalTokenRef.current) {
       lastExternalTokenRef.current = externalFile.token;
-      analyzeApkgFile(externalFile.file);
+      void analyzeApkgFile(externalFile.file);
     }
   }, [externalFile]);
 
@@ -221,6 +243,21 @@ export const ApkgImportSection: React.FC<ApkgImportSectionProps> = ({
     setMediaTotal(0);
     setNotesProcessed(0);
     setNotesTotal(selectedSummary.notes);
+    setStageMessage('Загрузка движка SQLite…');
+    setStagePercent(5);
+
+    let wasmBinary: ArrayBuffer;
+    try {
+      wasmBinary = await loadSqlWasmBinary();
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Не удалось загрузить движок SQLite (sql-wasm.wasm).';
+      setImporting(false);
+      setStep(1);
+      setError(msg);
+      return;
+    }
+
     setStageMessage('Подготовка импорта…');
     setStagePercent(10);
 
@@ -228,12 +265,62 @@ export const ApkgImportSection: React.FC<ApkgImportSectionProps> = ({
     const defaultPreset = meta.presets[0];
     const hasGitHub = Boolean(syncConfig?.token && syncConfig.owner && syncConfig.repo);
 
-    // Очередь последовательных async-записей в IndexedDB, чтобы не терять порядок сообщений из воркера
+    // Трекинг записанных сущностей для безопасного отката при отмене или ошибке
+    const existingDeckIds = new Set(meta.decks.map((d) => d.id));
+    const existingNtIds = new Set(meta.noteTypes.map((nt) => nt.id));
+    const createdDeckIds: string[] = [];
+    const createdNtIds: string[] = [];
+    const createdNoteIds: string[] = [];
+    const createdCardIds: string[] = [];
+    let aborted = false;
     let chain = Promise.resolve();
     let mediaCount = 0;
 
+    const abortAndRollback = async (reason?: string, logError = true) => {
+      if (aborted) return;
+      aborted = true;
+      terminateWorker();
+      cancelImportRef.current = null;
+
+      try {
+        await chain.catch(() => undefined);
+        if (
+          createdDeckIds.length > 0 ||
+          createdNtIds.length > 0 ||
+          createdNoteIds.length > 0 ||
+          createdCardIds.length > 0
+        ) {
+          await rollbackApkgImport({
+            deckIds: createdDeckIds,
+            noteTypeIds: createdNtIds,
+            noteIds: createdNoteIds,
+            cardIds: createdCardIds,
+            checkpointId,
+          });
+        } else {
+          await deleteImportCheckpoint(checkpointId);
+        }
+      } catch {
+        // ignore rollback cleanup errors
+      }
+
+      setImporting(false);
+      setStep(1);
+      if (reason) {
+        setError(reason);
+        if (logError) {
+          void recordDiagnosticError({ stage: 'apkg', message: `Импорт .apkg: ${reason}` });
+        }
+      } else {
+        showToast('Импорт отменён, частичные данные удалены');
+      }
+    };
+
+    cancelImportRef.current = () => abortAndRollback(undefined, false);
+
     const worker = createWorker();
     worker.onmessage = (ev: MessageEvent<ApkgWorkerResponse>) => {
+      if (aborted) return;
       const msg = ev.data;
       if (msg.type === 'stage') {
         setStageMessage(msg.message);
@@ -245,48 +332,75 @@ export const ApkgImportSection: React.FC<ApkgImportSectionProps> = ({
         setStageMessage(`Сохранение медиа (${msg.current}/${msg.total})…`);
         setStagePercent(45 + Math.round((msg.current / Math.max(1, msg.total)) * 28));
 
-        chain = chain.then(async () => {
-          const blob = new Blob([msg.payload.bytes], { type: msg.payload.mimeType });
-          await saveMediaWithQueue(
-            {
-              sha256: msg.payload.sha256,
-              path: msg.payload.path,
-              ext: msg.payload.ext,
-              mimeType: msg.payload.mimeType,
-              size: msg.payload.size,
-              originalNames: msg.payload.originalNames,
-              createdAt: Date.now(),
-            },
-            blob,
-            hasGitHub,
-          );
-        });
+        chain = chain
+          .then(async () => {
+            if (aborted) return;
+            const blob = new Blob([msg.payload.bytes], { type: msg.payload.mimeType });
+            await saveMediaWithQueue(
+              {
+                sha256: msg.payload.sha256,
+                path: msg.payload.path,
+                ext: msg.payload.ext,
+                mimeType: msg.payload.mimeType,
+                size: msg.payload.size,
+                originalNames: msg.payload.originalNames,
+                createdAt: Date.now(),
+              },
+              blob,
+              hasGitHub,
+            );
+          })
+          .catch((err) => {
+            void abortAndRollback(
+              err instanceof Error ? `Ошибка сохранения медиа: ${err.message}` : 'Ошибка сохранения медиа.',
+            );
+          });
       } else if (msg.type === 'import_batch') {
         setNotesProcessed(msg.current);
         setNotesTotal(msg.total);
         setStageMessage(`Запись карточек (${msg.current}/${msg.total})…`);
         setStagePercent(75 + Math.round((msg.current / Math.max(1, msg.total)) * 24));
 
-        chain = chain.then(async () => {
-          await applyApkgImportBatch({
-            decks: msg.payload.decks,
-            noteTypes: msg.payload.noteTypes,
-            notes: msg.payload.notes,
-            cards: msg.payload.cards,
-            mediaIndexEntries: msg.payload.mediaIndexEntries,
+        chain = chain
+          .then(async () => {
+            if (aborted) return;
+            for (const d of msg.payload.decks) {
+              if (!existingDeckIds.has(d.id)) createdDeckIds.push(d.id);
+            }
+            for (const nt of msg.payload.noteTypes) {
+              if (!existingNtIds.has(nt.id)) createdNtIds.push(nt.id);
+            }
+            for (const n of msg.payload.notes) createdNoteIds.push(n.id);
+            for (const c of msg.payload.cards) createdCardIds.push(c.id);
+
+            await applyApkgImportBatch({
+              decks: msg.payload.decks,
+              noteTypes: msg.payload.noteTypes,
+              notes: msg.payload.notes,
+              cards: msg.payload.cards,
+              mediaIndexEntries: msg.payload.mediaIndexEntries,
+            });
+            await saveImportCheckpoint({
+              id: checkpointId,
+              fileName: selectedFile.name,
+              processedNotes: msg.current,
+              totalNotes: msg.total,
+              mediaExtracted: mediaCount,
+              updatedAt: Date.now(),
+            });
+          })
+          .catch((err) => {
+            void abortAndRollback(
+              err instanceof Error
+                ? `Ошибка записи карточек в IndexedDB: ${err.message}`
+                : 'Ошибка записи карточек в IndexedDB.',
+            );
           });
-          await saveImportCheckpoint({
-            id: checkpointId,
-            fileName: selectedFile.name,
-            processedNotes: msg.current,
-            totalNotes: msg.total,
-            mediaExtracted: mediaCount,
-            updatedAt: Date.now(),
-          });
-        });
       } else if (msg.type === 'import_done') {
         chain = chain
           .then(async () => {
+            if (aborted) return;
+            cancelImportRef.current = null;
             await deleteImportCheckpoint(checkpointId);
             await refreshQueue();
             triggerSyncDirty();
@@ -301,21 +415,17 @@ export const ApkgImportSection: React.FC<ApkgImportSectionProps> = ({
             }
           })
           .catch((err) => {
-            setImporting(false);
-            setError(err instanceof Error ? err.message : 'Ошибка записи импорта в IndexedDB.');
-            terminateWorker();
+            void abortAndRollback(
+              err instanceof Error ? err.message : 'Ошибка завершения импорта в IndexedDB.',
+            );
           });
       } else if (msg.type === 'error') {
-        setImporting(false);
-        setError(msg.message);
-        terminateWorker();
+        void abortAndRollback(msg.message);
       }
     };
 
     worker.onerror = (ev) => {
-      setImporting(false);
-      setError(ev.message || 'Ошибка Web Worker во время импорта.');
-      terminateWorker();
+      void abortAndRollback(ev.message || 'Ошибка Web Worker во время импорта.');
     };
 
     const req: ApkgWorkerRequest = {
@@ -335,9 +445,10 @@ export const ApkgImportSection: React.FC<ApkgImportSectionProps> = ({
         rolloverHour: meta.settings.rolloverHour,
         maxNewOrder,
         baseUrl: import.meta.env.BASE_URL || './',
+        wasmBinary,
       },
     };
-    worker.postMessage(req);
+    worker.postMessage(req, [wasmBinary]);
   };
 
   const resetWizard = () => {
@@ -634,6 +745,16 @@ export const ApkgImportSection: React.FC<ApkgImportSectionProps> = ({
             <span>
               Заметки: {notesProcessed} / {notesTotal}
             </span>
+          </div>
+
+          <div>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => void cancelImportRef.current?.()}
+            >
+              Отменить импорт
+            </button>
           </div>
         </div>
       )}

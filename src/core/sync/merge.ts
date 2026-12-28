@@ -461,11 +461,16 @@ export function mergeMetaThreeWay(
   for (const [sha, entry] of Object.entries(remote.mediaIndex ?? {})) {
     const prev = mergedMediaIndex[sha];
     if (!prev) {
-      mergedMediaIndex[sha] = entry;
+      mergedMediaIndex[sha] = {
+        ...entry,
+        originalNames: (entry.originalNames ?? []).slice(0, 5),
+      };
     } else {
       mergedMediaIndex[sha] = {
         ...prev,
-        originalNames: Array.from(new Set([...(prev.originalNames ?? []), ...(entry.originalNames ?? [])])),
+        originalNames: Array.from(
+          new Set([...(prev.originalNames ?? []), ...(entry.originalNames ?? [])]),
+        ).slice(0, 5),
         createdAt: Math.min(prev.createdAt ?? entry.createdAt, entry.createdAt),
       };
     }

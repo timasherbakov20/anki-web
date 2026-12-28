@@ -2,17 +2,24 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildDecksFromAnki,
+  buildMediaLookupKeys,
   buildMediaRepoPath,
+  chooseCollectionEntry,
+  computeDeterministicGuid,
   convertAnkiCardToState,
   convertAnkiNotetype,
   convertNotesBatch,
   extractAllMediaTokens,
   extractImgSrcTokens,
   extractSoundTokens,
+  hasZstdMagic,
+  isValidWasmMagic,
+  mergeMediaOriginalNames,
   parseAnkiMediaProtobuf,
   parseAnkiTemplateConfigProtobuf,
   rewriteMediaTokens,
   sanitizeApkgHtmlForDarkMode,
+  splitAnkiFields,
 } from './index';
 import { renderCardContent } from '../templates';
 
@@ -90,9 +97,13 @@ test('extractSoundTokens, extractImgSrcTokens, and rewriteMediaTokens convert to
 
 test('sanitizeApkgHtmlForDarkMode strips scripts, event handlers, and inline dark-mode-breaking colors', () => {
   const dirty =
-    '<div style="color: black; background: #fff;" onclick="alert(1)"><font color="red">Привет</font><script>evil()</script></div>';
+    '<div style="color: black; background: #fff;" onclick="alert(1)"><font color="red">Привет</font><script>evil()</script><style>.x{color:#000}</style><svg><circle/></svg><form action="/x"></form><a href="javascript:alert(1)">bad</a></div>';
   const clean = sanitizeApkgHtmlForDarkMode(dirty);
   assert.ok(!clean.includes('<script'));
+  assert.ok(!clean.includes('<style'));
+  assert.ok(!clean.includes('<svg'));
+  assert.ok(!clean.includes('<form'));
+  assert.ok(!clean.includes('javascript:'));
   assert.ok(!clean.includes('onclick'));
   assert.ok(!clean.includes('style='));
   assert.ok(!clean.includes('color='));
@@ -195,3 +206,96 @@ test('convertNotesBatch deduplicates by guid and respects importProgress toggle'
   assert.deepEqual(rendered.audioFront, [`sha256:${shaCat}`]);
   assert.equal(rendered.frontHtml, 'cat');
 });
+
+test('chooseCollectionEntry prioritizes anki21b over anki21 over anki2', () => {
+  assert.deepEqual(chooseCollectionEntry(['collection.anki2', 'collection.anki21', 'collection.anki21b']), {
+    entryName: 'collection.anki21b',
+    format: 'anki21b',
+  });
+  assert.deepEqual(chooseCollectionEntry(['collection.anki2', 'collection.anki21']), {
+    entryName: 'collection.anki21',
+    format: 'anki21',
+  });
+  assert.deepEqual(chooseCollectionEntry(['collection.anki2']), {
+    entryName: 'collection.anki2',
+    format: 'anki2',
+  });
+  assert.equal(chooseCollectionEntry(['media']), null);
+});
+
+test('isValidWasmMagic and hasZstdMagic accurately identify binary headers', () => {
+  assert.equal(isValidWasmMagic(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00])), true);
+  assert.equal(isValidWasmMagic(new Uint8Array([0x3c, 0x21, 0x44, 0x4f, 0x43, 0x54])), false); // <!DOCT
+  assert.equal(hasZstdMagic(new Uint8Array([0x28, 0xb5, 0x2f, 0xfd, 0x00])), true);
+  assert.equal(hasZstdMagic(new Uint8Array([0x7b, 0x22, 0x30, 0x22])), false); // {"0"
+});
+
+test('computeDeterministicGuid produces stable unique fallback GUIDs', () => {
+  const g1 = computeDeterministicGuid('10', 'cat\x1fкот');
+  const g2 = computeDeterministicGuid('10', 'cat\x1fкот');
+  const g3 = computeDeterministicGuid('10', 'dog\x1fсобака');
+  assert.equal(g1, g2);
+  assert.notEqual(g1, g3);
+  assert.ok(g1.startsWith('karta_auto_'));
+});
+
+test('convertAnkiCardToState guards against factor=0, negative ivl seconds, and NaN/Infinity', () => {
+  const card = convertAnkiCardToState(
+    {
+      id: 'c-bad',
+      nid: 'n-bad',
+      did: '1',
+      ord: 0,
+      modSec: Number.NaN,
+      type: 1, // learning
+      queue: 1,
+      due: Number.POSITIVE_INFINITY,
+      ivl: -600, // 600 seconds learning interval
+      factor: 0,
+      reps: 1,
+      lapses: -3,
+    },
+    'note-1',
+    'deck-1',
+    0,
+    {
+      importProgress: true,
+      startingEase: 2.5,
+      colCreationSec: 1700000000,
+      rolloverHour: 4,
+      nowMs: 1700001000_000,
+    },
+  );
+
+  assert.equal(card.state, 'learning');
+  assert.equal(card.easeFactor, 2.5);
+  assert.equal(card.lapses, 0);
+  assert.equal(card.intervalDays, 0);
+  assert.ok(Number.isFinite(card.updatedAt));
+  assert.equal(card.learningDueTs, 1700001000_000 + 600_000);
+});
+
+test('splitAnkiFields preserves empty fields and buildMediaLookupKeys handles entities and NFC/NFD', () => {
+  assert.deepEqual(splitAnkiFields('hello\x1f\x1fмир\x1f', ['A', 'B', 'C', 'D']), {
+    A: 'hello',
+    B: '',
+    C: 'мир',
+    D: '',
+  });
+
+  const nfd = 'Cafe\u0301 &amp; Tea.mp3'; // decomposed é + HTML entity
+  const keys = buildMediaLookupKeys(nfd);
+  assert.ok(keys.includes('café & tea.mp3'.normalize('NFC')));
+  assert.ok(keys.includes('café & tea.mp3'.normalize('NFD')));
+
+  const imgHtml = '<img src="Cafe%CC%81%20%26amp%3B%20Tea.png">';
+  const tokens = extractImgSrcTokens(imgHtml);
+  assert.equal(tokens.length, 1);
+});
+
+test('mergeMediaOriginalNames deduplicates and caps list at 5 aliases', () => {
+  const merged = mergeMediaOriginalNames(['a.mp3', 'b.mp3', 'c.mp3'], ['c.mp3', 'd.mp3', 'e.mp3', 'f.mp3', 'g.mp3']);
+  assert.equal(merged.length, 5);
+  assert.deepEqual(merged, ['a.mp3', 'b.mp3', 'c.mp3', 'd.mp3', 'e.mp3']);
+});
+

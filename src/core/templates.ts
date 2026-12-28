@@ -123,10 +123,25 @@ function collectAudioFromTemplate(template: string, fields: Record<string, strin
   return refs;
 }
 
+function formatFurigana(raw: string): string {
+  return raw.replace(
+    /([^\s\[\]<>]+)\[([^\]]+)\]/g,
+    (_m, base: string, reading: string) => `<ruby>${base}<rt>${reading}</rt></ruby>`,
+  );
+}
+
+function formatKanjiOnly(raw: string): string {
+  return raw.replace(/\[[^\]]+\]/g, '');
+}
+
+function formatKanaOnly(raw: string): string {
+  return raw.replace(/([^\s\[\]<>]+)\[([^\]]+)\]/g, (_m, _base: string, reading: string) => reading);
+}
+
 function evaluateConditionals(template: string, fields: Record<string, string>): string {
   let out = template;
-  // Iteratively resolve {{#Field}}...{{/Field}} and {{^Field}}...{{/Field}} (supports modest nesting)
-  for (let pass = 0; pass < 4; pass++) {
+  // Итеративно раскрываем вложенные {{#Field}}...{{/Field}} и {{^Field}}...{{/Field}}
+  for (let pass = 0; pass < 6; pass++) {
     const prev = out;
     out = out.replace(
       /\{\{#([^}]+)\}\}([\s\S]*?)\{\{\/\1\}\}/g,
@@ -153,35 +168,45 @@ function interpolateTemplate(
   opts?: { activeClozeOrdinal?: number; revealCloze?: boolean; frontSideHtml?: string },
 ): string {
   let out = evaluateConditionals(template, fields);
-  if (opts?.frontSideHtml !== undefined) {
-    out = out.replace(/\{\{FrontSide\}\}/g, () => opts.frontSideHtml ?? '');
-  }
+  out = out.replace(/\{\{FrontSide\}\}/g, () => opts?.frontSideHtml ?? '');
   out = out.replace(
-    /\{\{cloze:([^}]+)\}\}/g,
+    /\{\{cloze:([^}]+)\}\}/gi,
     (_full, fieldName: string) => {
       const val = getFieldCaseInsensitive(fields, fieldName.trim());
       return formatClozeText(val, opts?.activeClozeOrdinal ?? 0, Boolean(opts?.revealCloze));
     },
   );
-  out = out.replace(/\{\{text:([^}]+)\}\}/g, (_full, fieldName: string) => {
+  out = out.replace(/\{\{furigana:([^}]+)\}\}/gi, (_full, fieldName: string) => {
+    return formatFurigana(stripAudioTags(getFieldCaseInsensitive(fields, fieldName.trim())));
+  });
+  out = out.replace(/\{\{kanji:([^}]+)\}\}/gi, (_full, fieldName: string) => {
+    return formatKanjiOnly(stripAudioTags(getFieldCaseInsensitive(fields, fieldName.trim())));
+  });
+  out = out.replace(/\{\{kana:([^}]+)\}\}/gi, (_full, fieldName: string) => {
+    return formatKanaOnly(stripAudioTags(getFieldCaseInsensitive(fields, fieldName.trim())));
+  });
+  out = out.replace(/\{\{text:([^}]+)\}\}/gi, (_full, fieldName: string) => {
     return stripHtml(getFieldCaseInsensitive(fields, fieldName.trim()));
   });
-  out = out.replace(/\{\{type:([^}]+)\}\}/g, () => '');
-  out = out.replace(/\{\{hint:([^}]+)\}\}/g, (_full, fieldName: string) => {
+  out = out.replace(/\{\{type:([^}]+)\}\}/gi, () => '');
+  out = out.replace(/\{\{hint:([^}]+)\}\}/gi, (_full, fieldName: string) => {
     const val = stripAudioTags(getFieldCaseInsensitive(fields, fieldName.trim()));
     return val ? `<div class="card-hint">${val}</div>` : '';
   });
-  out = out.replace(/\{\{Tags\}\}/g, () => '');
-  out = out.replace(/\{\{Deck\}\}/g, () => '');
-  out = out.replace(/\{\{Subdeck\}\}/g, () => '');
-  out = out.replace(/\{\{Card\}\}/g, () => '');
+  out = out.replace(/\{\{(?:Tags|Deck|Subdeck|Card|Type)\}\}/gi, () => '');
+  // Цепочки модификаторов вида {{edit:text:Field}}
+  out = out.replace(/\{\{(?:[a-zA-Z0-9_-]+:)+([^{}]+?)\}\}/g, (_full, fieldName: string) => {
+    return stripAudioTags(getFieldCaseInsensitive(fields, fieldName.trim()));
+  });
   out = out.replace(FIELD_REGEX, (_full, fieldName: string) => {
     return stripAudioTags(getFieldCaseInsensitive(fields, fieldName));
   });
-  // Catch custom field names with spaces or Cyrillic/Unicode letters
+  // Имена полей с пробелами, кириллицей или Unicode
   out = out.replace(/\{\{([^{}:#/]+)\}\}/g, (_full, fieldName: string) => {
     return stripAudioTags(getFieldCaseInsensitive(fields, fieldName.trim()));
   });
+  // Убираем любые оставшиеся нераскрытые {{...}} / {{/Field}} / {{#Field}}, чтобы сырые теги не торчали на карточке
+  out = out.replace(/\{\{[#^/]?[^{}]*\}\}/g, '');
   return out;
 }
 

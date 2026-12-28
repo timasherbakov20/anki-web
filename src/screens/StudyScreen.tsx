@@ -33,6 +33,30 @@ interface StudyScreenProps {
 
 const RATINGS: Rating[] = [1, 2, 3, 4];
 
+const DATA_MEDIA_SHA_RE = /data-media-sha256=["']([a-f0-9]{64})["']/gi;
+
+function extractImageShasFromHtml(html: string): string[] {
+  const result: string[] = [];
+  DATA_MEDIA_SHA_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = DATA_MEDIA_SHA_RE.exec(html)) !== null) {
+    result.push(match[1].toLowerCase());
+  }
+  return result;
+}
+
+function getPlayableAudioShas(refs: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const ref of refs) {
+    const sha = parseContentAddressedSha(ref);
+    if (!sha || seen.has(sha)) continue;
+    seen.add(sha);
+    out.push(sha);
+  }
+  return out;
+}
+
 export const StudyScreen: React.FC<StudyScreenProps> = ({ deckId, onNavigate }) => {
   const {
     meta,
@@ -135,7 +159,15 @@ export const StudyScreen: React.FC<StudyScreenProps> = ({ deckId, onNavigate }) 
     setAudioNotice(null);
   }, [activeCard?.id]);
 
-  // Предзагрузка аудио для ближайших 2–3 карточек очереди изучения
+  // Остановка аудио и освобождение неиспользуемых Blob URL при уходе с экрана изучения
+  useEffect(() => {
+    return () => {
+      audioEngine.stop();
+      audioEngine.clearUnusedCache();
+    };
+  }, []);
+
+  // Предзагрузка аудио для ближайших 2–3 карточек очереди изучения + очистка старых Blob URL
   useEffect(() => {
     const upcoming = [
       ...queue.learningDue,
@@ -144,17 +176,58 @@ export const StudyScreen: React.FC<StudyScreenProps> = ({ deckId, onNavigate }) 
       ...queue.learningUpcoming,
     ].slice(0, 4);
     const refsToPreload: string[] = [];
+    const keepShas = new Set<string>();
+
     for (const c of upcoming) {
       const n = notes.find((note) => note.id === c.noteId);
       const nt = n ? getNoteType(n.noteTypeId) : undefined;
       if (!n || !nt) continue;
       const r = renderCardContent(n, nt, c.templateOrdinal);
-      refsToPreload.push(...r.audioFront, ...r.audioBack);
+      for (const ref of [...r.audioFront, ...r.audioBack]) {
+        refsToPreload.push(ref);
+        const sha = parseContentAddressedSha(ref);
+        if (sha) keepShas.add(sha);
+      }
+      for (const sha of [
+        ...extractImageShasFromHtml(r.frontHtml),
+        ...extractImageShasFromHtml(r.backHtml),
+        ...extractImageShasFromHtml(r.extraHtml),
+        ...extractImageShasFromHtml(r.noteHtml),
+      ]) {
+        keepShas.add(sha);
+      }
     }
+
+    audioEngine.pruneCache(keepShas);
     if (refsToPreload.length > 0) {
       audioEngine.preloadRefs(refsToPreload);
     }
   }, [queue, notes, getNoteType]);
+
+  const frontAudioShas = useMemo(
+    () => (rendered ? getPlayableAudioShas(rendered.audioFront) : []),
+    [rendered],
+  );
+  const backAudioShas = useMemo(
+    () => (rendered ? getPlayableAudioShas(rendered.audioBack) : []),
+    [rendered],
+  );
+
+  const playSingleSha = useCallback(
+    async (sha: string) => {
+      audioEngine.unlock();
+      setAudioNotice(null);
+      const status = await audioEngine.playBySha256(sha);
+      if (status === 'offline_missing') {
+        setAudioNotice('Аудио недоступно офлайн');
+        showToast('Аудио недоступно офлайн');
+      } else if (status === 'not_found') {
+        setAudioNotice('Аудиофайл не найден');
+        showToast('Аудиофайл не найден');
+      }
+    },
+    [showToast],
+  );
 
   const playCardSideAudio = useCallback(
     async (side: 'front' | 'back', allowTtsFallback: boolean) => {
@@ -189,26 +262,30 @@ export const StudyScreen: React.FC<StudyScreenProps> = ({ deckId, onNavigate }) 
     [rendered, activeNote, revealed, showToast],
   );
 
-  // Автовоспроизведение лицевой стороны при смене карточки (только для реального аудио [sound:sha256:...])
+  // Автовоспроизведение лицевой стороны: только первый [sound:...] клип (без наложения)
   useEffect(() => {
     if (!activeCard || !rendered || !autoPlayAudio) return;
     if (lastAutoPlayedFrontRef.current === activeCard.id) return;
-    const hasAudio = rendered.audioFront.some((r) => parseContentAddressedSha(r) !== null);
-    if (!hasAudio) return;
+    if (frontAudioShas.length === 0) return;
     lastAutoPlayedFrontRef.current = activeCard.id;
-    void playCardSideAudio('front', false);
-  }, [activeCard, rendered, autoPlayAudio, playCardSideAudio]);
+    void audioEngine.playBySha256(frontAudioShas[0]).then((status) => {
+      if (status === 'offline_missing') setAudioNotice('Аудио недоступно офлайн');
+      else if (status === 'not_found') setAudioNotice('Аудиофайл не найден');
+    });
+  }, [activeCard, rendered, autoPlayAudio, frontAudioShas]);
 
-  // Автовоспроизведение обратной стороны при показе ответа
+  // Автовоспроизведение обратной стороны: только первый [sound:...] клип
   useEffect(() => {
     if (!activeCard || !rendered || !revealed || !autoPlayAudioBack) return;
     const key = `${activeCard.id}:back`;
     if (lastAutoPlayedBackRef.current === key) return;
-    const hasAudio = rendered.audioBack.some((r) => parseContentAddressedSha(r) !== null);
-    if (!hasAudio) return;
+    if (backAudioShas.length === 0) return;
     lastAutoPlayedBackRef.current = key;
-    void playCardSideAudio('back', false);
-  }, [activeCard, rendered, revealed, autoPlayAudioBack, playCardSideAudio]);
+    void audioEngine.playBySha256(backAudioShas[0]).then((status) => {
+      if (status === 'offline_missing') setAudioNotice('Аудио недоступно офлайн');
+      else if (status === 'not_found') setAudioNotice('Аудиофайл не найден');
+    });
+  }, [activeCard, rendered, revealed, autoPlayAudioBack, backAudioShas]);
 
   const handleReveal = useCallback(() => {
     audioEngine.unlock();
@@ -670,6 +747,26 @@ export const StudyScreen: React.FC<StudyScreenProps> = ({ deckId, onNavigate }) 
                 html={rendered.isCloze && revealed ? rendered.backHtml : rendered.frontHtml}
               />
 
+              {frontAudioShas.length > 1 && (
+                <div
+                  aria-label="Аудио лицевой стороны"
+                  style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'center', gap: 8 }}
+                >
+                  {frontAudioShas.map((sha, idx) => (
+                    <button
+                      key={`front-audio-${sha}`}
+                      type="button"
+                      className="card-audio-chip"
+                      aria-label={`Воспроизвести аудио ${idx + 1} на лицевой стороне`}
+                      onClick={() => void playSingleSha(sha)}
+                    >
+                      <Volume2 size={14} />
+                      <span>Аудио {idx + 1}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+
               {revealed && (
                 <>
                   <div
@@ -712,6 +809,26 @@ export const StudyScreen: React.FC<StudyScreenProps> = ({ deckId, onNavigate }) 
                       }}
                       html={rendered.noteHtml}
                     />
+                  )}
+
+                  {backAudioShas.length > 1 && (
+                    <div
+                      aria-label="Аудио обратной стороны"
+                      style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'center', gap: 8 }}
+                    >
+                      {backAudioShas.map((sha, idx) => (
+                        <button
+                          key={`back-audio-${sha}`}
+                          type="button"
+                          className="card-audio-chip"
+                          aria-label={`Воспроизвести аудио ${idx + 1} на обратной стороне`}
+                          onClick={() => void playSingleSha(sha)}
+                        >
+                          <Volume2 size={14} />
+                          <span>Ответ {idx + 1}</span>
+                        </button>
+                      ))}
+                    </div>
                   )}
                 </>
               )}

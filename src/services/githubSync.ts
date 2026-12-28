@@ -1,14 +1,16 @@
 import {
   SCHEMA_VERSION,
+  base64ToUtf8,
   isSyncDataPath,
   parseSyncFilesMap,
   type MetaDocument,
   type RepositoryDataSnapshot,
   type SyncConfig,
 } from '../core';
+import { recordDiagnosticError } from './diagnostics';
 
 const API_BASE = 'https://api.github.com';
-const MAX_CONCURRENCY = 4;
+const MAX_CONCURRENCY = 3;
 const MAX_RATE_RETRIES = 3;
 
 export type GitHubErrorCode =
@@ -76,13 +78,7 @@ function encodeBranchRef(branch: string): string {
 }
 
 function decodeBase64Utf8(base64: string): string {
-  const cleaned = base64.replace(/\s+/g, '');
-  const binary = atob(cleaned);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return new TextDecoder().decode(bytes);
+  return base64ToUtf8(base64);
 }
 
 function parseRetryAfterMs(response: Response): number | null {
@@ -162,7 +158,13 @@ async function githubRequest<T>(
         },
         body: options.body ? JSON.stringify(options.body) : undefined,
       });
-    } catch {
+    } catch (err) {
+      void recordDiagnosticError({
+        stage: 'sync',
+        url,
+        message: 'Нет связи с GitHub API.',
+        details: err instanceof Error ? err.message : String(err),
+      });
       throw new GitHubSyncError(
         'network',
         'Нет связи с GitHub API. Изменения сохранены локально и отправятся позже.',
@@ -175,6 +177,12 @@ async function githubRequest<T>(
 
     const status = response.status;
     if (status === 401) {
+      void recordDiagnosticError({
+        stage: 'sync',
+        status,
+        url,
+        message: 'Неверный или истёкший токен GitHub (401).',
+      });
       throw new GitHubSyncError(
         'unauthorized',
         'Неверный или истёкший токен GitHub (401). Проверьте Fine-grained PAT.',
@@ -191,6 +199,12 @@ async function githubRequest<T>(
         await sleep(Math.max(400, waitMs));
         continue;
       }
+      void recordDiagnosticError({
+        stage: 'sync',
+        status,
+        url,
+        message: 'Превышен лимит запросов GitHub API.',
+      });
       throw new GitHubSyncError(
         'rate_limit',
         'Превышен лимит запросов GitHub API. Повторите попытку после окончания отсчёта.',
@@ -199,6 +213,12 @@ async function githubRequest<T>(
     }
 
     if (status === 403) {
+      void recordDiagnosticError({
+        stage: 'sync',
+        status,
+        url,
+        message: 'Недостаточно прав у токена (403).',
+      });
       throw new GitHubSyncError(
         'forbidden',
         'Недостаточно прав у токена (403). Выдайте Contents: Read and write для выбранного репозитория.',
@@ -207,6 +227,12 @@ async function githubRequest<T>(
     }
 
     if (status === 404) {
+      void recordDiagnosticError({
+        stage: 'sync',
+        status,
+        url,
+        message: 'Ресурс GitHub не найден (404).',
+      });
       throw new GitHubSyncError(
         'not_found',
         'Репозиторий, ветка или файл не найдены (404). Проверьте owner, repo и branch.',
@@ -222,6 +248,12 @@ async function githubRequest<T>(
       );
     }
 
+    void recordDiagnosticError({
+      stage: 'sync',
+      status,
+      url,
+      message: `Ошибка GitHub API (${status}).`,
+    });
     throw new GitHubSyncError(
       'unknown',
       `Ошибка GitHub API (${status}). Повторите синхронизацию позже.`,
@@ -322,6 +354,14 @@ export async function verifyGitHubConnection(
     `${base}/git/trees/${commit.tree.sha}?recursive=1`,
     { onRateLimit },
   );
+
+  if (tree.truncated) {
+    void recordDiagnosticError({
+      stage: 'sync',
+      url: `${API_BASE}${base}/git/trees/${commit.tree.sha}?recursive=1`,
+      message: 'Дерево репозитория GitHub усечено (truncated=true). Репозиторий содержит слишком много файлов.',
+    });
+  }
 
   const metaEntry = tree.tree.find((item) => item.type === 'blob' && item.path === 'data/meta.json');
   let remoteMeta: MetaDocument | null = null;
@@ -435,6 +475,13 @@ export async function pullRemoteSnapshot(
       `${base}/git/trees/${headTreeSha}?recursive=1`,
       { onRateLimit },
     );
+    if (tree.truncated) {
+      void recordDiagnosticError({
+        stage: 'sync',
+        url: `${API_BASE}${base}/git/trees/${headTreeSha}?recursive=1`,
+        message: 'Дерево репозитория усечено (truncated=true) при полной загрузке данных.',
+      });
+    }
     const dataBlobs = tree.tree.filter((t) => t.type === 'blob' && isSyncDataPath(t.path));
     files = {};
 

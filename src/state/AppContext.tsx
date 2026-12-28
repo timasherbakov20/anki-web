@@ -18,6 +18,7 @@ import {
   getSiblingsToBury,
   getStudyDay,
   getSubtreeDeckIds,
+  mergeMediaOriginalNames,
   sm2Scheduler,
   type AppSettings,
   type CardState,
@@ -61,6 +62,7 @@ import {
   replaceEntireSnapshot,
   resetToDemoCollection,
   revertUndo,
+  rollbackApkgImportRecords,
   saveApkgImportBatch,
   saveDeckAndMeta,
   saveNoteAndCards,
@@ -162,6 +164,13 @@ interface AppContextValue {
     notes: Note[];
     cards: CardState[];
     mediaIndexEntries: MediaIndexEntry[];
+  }) => Promise<void>;
+  rollbackApkgImport: (input: {
+    deckIds: string[];
+    noteTypeIds: string[];
+    noteIds: string[];
+    cardIds: string[];
+    checkpointId?: string;
   }) => Promise<void>;
   // === Stage 3.2 Public Deck Library ===
   installLibraryDeck: (input: {
@@ -1164,11 +1173,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         mediaIndex[entry.sha256] = prev
           ? {
               ...prev,
-              originalNames: Array.from(
-                new Set([...prev.originalNames, ...entry.originalNames]),
-              ),
+              originalNames: mergeMediaOriginalNames(prev.originalNames, entry.originalNames),
             }
-          : entry;
+          : {
+              ...entry,
+              originalNames: mergeMediaOriginalNames([], entry.originalNames),
+            };
       }
 
       const nextMeta: MetaDocument = {
@@ -1200,6 +1210,53 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (batch.cards.length > 0) {
         setCards((prev) => [...prev, ...batch.cards]);
       }
+    },
+    [],
+  );
+
+  const rollbackApkgImport = useCallback(
+    async (input: {
+      deckIds: string[];
+      noteTypeIds: string[];
+      noteIds: string[];
+      cardIds: string[];
+      checkpointId?: string;
+    }) => {
+      const snap = snapshotRef.current;
+      if (!snap) return;
+
+      const deckSet = new Set(input.deckIds);
+      const ntSet = new Set(input.noteTypeIds);
+      const noteSet = new Set(input.noteIds);
+      const cardSet = new Set(input.cardIds);
+
+      const nextMeta: MetaDocument = {
+        ...snap.meta,
+        decks: snap.meta.decks.filter((d) => !deckSet.has(d.id)),
+        noteTypes: snap.meta.noteTypes.filter((nt) => !ntSet.has(nt.id)),
+        pinnedDeckIds: snap.meta.pinnedDeckIds.filter((id) => !deckSet.has(id)),
+        updatedAt: Date.now(),
+      };
+
+      await rollbackApkgImportRecords({
+        meta: nextMeta,
+        noteIds: input.noteIds,
+        cardIds: input.cardIds,
+        checkpointId: input.checkpointId,
+      });
+
+      const nextNotes = snap.notes.filter((n) => !noteSet.has(n.id));
+      const nextCards = snap.cards.filter((c) => !cardSet.has(c.id));
+
+      snapshotRef.current = {
+        ...snap,
+        meta: nextMeta,
+        notes: nextNotes,
+        cards: nextCards,
+      };
+      setMeta(nextMeta);
+      setNotes(nextNotes);
+      setCards(nextCards);
     },
     [],
   );
@@ -1283,9 +1340,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         mediaIndex[entry.sha256] = prev
           ? {
               ...prev,
-              originalNames: Array.from(new Set([...prev.originalNames, ...entry.originalNames])),
+              originalNames: mergeMediaOriginalNames(prev.originalNames, entry.originalNames),
             }
-          : entry;
+          : {
+              ...entry,
+              originalNames: mergeMediaOriginalNames([], entry.originalNames),
+            };
       }
 
       const nextMeta: MetaDocument = {
@@ -1380,6 +1440,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       resolveFirstConnect,
       resolveConflict,
       applyApkgImportBatch,
+      rollbackApkgImport,
       installLibraryDeck,
       applyLibrarySubscriptionUpdate,
       triggerSyncDirty: markDirty,
@@ -1427,6 +1488,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       resolveFirstConnect,
       resolveConflict,
       applyApkgImportBatch,
+      rollbackApkgImport,
       installLibraryDeck,
       applyLibrarySubscriptionUpdate,
       markDirty,

@@ -4,17 +4,21 @@ import { decompress as fzstdDecompress } from 'fzstd';
 import initSqlJs, { type Database, type SqlJsStatic } from 'sql.js';
 import {
   buildDecksFromAnki,
+  buildMediaLookupKeys,
   buildMediaRepoPath,
+  chooseCollectionEntry,
   collectNoteMediaNames,
   convertAnkiNotetype,
   convertNotesBatch,
   detectMediaMime,
   hasZstdMagic,
   isSupportedMediaFilename,
+  isValidWasmMagic,
+  mergeMediaOriginalNames,
   parseAnkiMediaProtobuf,
   parseAnkiNotetypeKindProtobuf,
   parseAnkiTemplateConfigProtobuf,
-  safeDecodeFilename,
+  stripUtf8Bom,
   type ApkgAnalyzeResult,
   type ApkgCollectionFormat,
   type ApkgDeckPreview,
@@ -103,6 +107,7 @@ async function indexZipEntries(
         }
         if (final) {
           extracted.set(entry.name, concatChunks(chunks));
+          chunks.length = 0;
           resolve();
         }
       };
@@ -159,6 +164,7 @@ async function extractZipSubset(
         if (chunk && chunk.byteLength > 0) chunks.push(chunk);
         if (final) {
           const merged = concatChunks(chunks);
+          chunks.length = 0;
           onEntry(entry.name, merged).then(resolve, reject);
         }
       };
@@ -189,13 +195,34 @@ async function extractZipSubset(
 
 let sqlJsPromise: Promise<SqlJsStatic> | null = null;
 
-function getSqlJs(baseUrl: string): Promise<SqlJsStatic> {
+function getSqlJs(baseUrl: string, wasmBinary?: ArrayBuffer): Promise<SqlJsStatic> {
   if (!sqlJsPromise) {
-    const normalizedBase = baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`;
-    const wasmUrl = new URL(`${normalizedBase}sql-wasm.wasm`, self.location.href).href;
-    sqlJsPromise = initSqlJs({
-      locateFile: () => wasmUrl,
-    });
+    if (wasmBinary) {
+      const head = new Uint8Array(wasmBinary, 0, Math.min(4, wasmBinary.byteLength));
+      if (!isValidWasmMagic(head)) {
+        const hex = Array.from(head)
+          .map((b) => b.toString(16).padStart(2, '0'))
+          .join(' ');
+        return Promise.reject(
+          new Error(
+            `Передан некорректный файл sql-wasm.wasm (ожидалось 00 61 73 6d, получено ${hex || 'пусто'}).`,
+          ),
+        );
+      }
+      sqlJsPromise = initSqlJs({ wasmBinary }).catch((err) => {
+        sqlJsPromise = null;
+        throw err;
+      });
+    } else {
+      const normalizedBase = baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`;
+      const wasmUrl = new URL(`${normalizedBase}sql-wasm.wasm`, self.location.href).href;
+      sqlJsPromise = initSqlJs({
+        locateFile: () => wasmUrl,
+      }).catch((err) => {
+        sqlJsPromise = null;
+        throw err;
+      });
+    }
   }
   return sqlJsPromise;
 }
@@ -229,20 +256,23 @@ function parseMediaTable(
     return { mediaMap, mediaSizes };
   }
 
+  // Проверяем Zstandard для любого формата архива
   const data = maybeDecompressZstd(rawMediaBytes);
 
-  // Пробуем JSON для классических .anki2 / .anki21 (или если файл начинается с '{')
-  const startsWithBrace = data[0] === 0x7b;
+  // Снимаем возможный UTF-8 BOM (\uFEFF) перед проверкой JSON
+  const decodedText = stripUtf8Bom(new TextDecoder('utf-8', { fatal: false }).decode(data)).trimStart();
+  const startsWithBrace = decodedText.startsWith('{');
   if (format !== 'anki21b' || startsWithBrace) {
     try {
-      const jsonText = new TextDecoder().decode(data);
-      const parsed = JSON.parse(jsonText) as Record<string, string>;
-      for (const [k, v] of Object.entries(parsed)) {
-        if (typeof v === 'string' && v.trim()) {
-          mediaMap.set(k, v.trim());
+      const parsed = JSON.parse(decodedText) as Record<string, string>;
+      if (parsed && typeof parsed === 'object') {
+        for (const [k, v] of Object.entries(parsed)) {
+          if (typeof v === 'string' && v.trim()) {
+            mediaMap.set(k.trim(), v.trim());
+          }
         }
+        return { mediaMap, mediaSizes };
       }
-      return { mediaMap, mediaSizes };
     } catch {
       // Fallback к protobuf ниже
     }
@@ -270,134 +300,164 @@ function readAnkiCollectionFromDb(
   const warnings: string[] = [];
 
   let colCreationSec = Math.floor(Date.now() / 1000);
-  const crtRes = db.exec('SELECT crt FROM col LIMIT 1');
-  if (crtRes.length > 0 && crtRes[0].values.length > 0) {
-    colCreationSec = Number(crtRes[0].values[0][0]) || colCreationSec;
+  try {
+    const crtRes = db.exec('SELECT crt FROM col LIMIT 1');
+    if (crtRes.length > 0 && crtRes[0].values.length > 0) {
+      const parsedCrt = Number(crtRes[0].values[0][0]);
+      if (Number.isFinite(parsedCrt) && parsedCrt >= 631_152_000 && parsedCrt <= 7_258_118_400) {
+        colCreationSec = parsedCrt;
+      }
+    }
+  } catch {
+    // оставляем текущий timestamp
   }
 
-  // === Decks ===
+  // === Decks (схема 2.1.28+ с автоматическим fallback на JSON в col.decks) ===
   const decks: RawAnkiDeck[] = [];
   if (tableExists(db, 'decks')) {
-    // Современная схема (anki21b / Anki 2.1.28+)
-    const res = db.exec('SELECT id, name FROM decks');
-    if (res.length > 0) {
-      for (const row of res[0].values) {
-        const id = String(row[0]);
-        // В anki21b символ \x1f используется как разделитель иерархии вместо ::
-        const rawName = String(row[1] ?? '').replace(/\x1f/g, '::').trim();
-        if (rawName) decks.push({ id, name: rawName });
+    try {
+      const res = db.exec('SELECT id, name FROM decks');
+      if (res.length > 0) {
+        for (const row of res[0].values) {
+          const id = String(row[0]);
+          // В anki21b символ \x1f используется как разделитель иерархии вместо ::
+          const rawName = String(row[1] ?? '').replace(/\x1f/g, '::').trim();
+          if (rawName) decks.push({ id, name: rawName });
+        }
       }
+    } catch {
+      // fallback ниже
     }
-  } else {
-    // Классическая схема (JSON в col.decks)
-    const colDecksRes = db.exec('SELECT decks FROM col LIMIT 1');
-    if (colDecksRes.length > 0 && colDecksRes[0].values[0]?.[0]) {
-      const decksJson = JSON.parse(String(colDecksRes[0].values[0][0])) as Record<
-        string,
-        { id?: number | string; name?: string }
-      >;
-      for (const [key, val] of Object.entries(decksJson)) {
-        const id = String(val.id ?? key);
-        const name = String(val.name ?? '').trim();
-        if (name) decks.push({ id, name });
+  }
+  if (decks.length === 0) {
+    try {
+      const colDecksRes = db.exec('SELECT decks FROM col LIMIT 1');
+      const rawJson = colDecksRes.length > 0 ? colDecksRes[0].values[0]?.[0] : null;
+      if (rawJson && typeof rawJson === 'string' && rawJson.trim()) {
+        const decksJson = JSON.parse(stripUtf8Bom(rawJson)) as Record<
+          string,
+          { id?: number | string; name?: string }
+        >;
+        for (const [key, val] of Object.entries(decksJson ?? {})) {
+          if (!val || typeof val !== 'object') continue;
+          const id = String(val.id ?? key);
+          const name = String(val.name ?? '').replace(/\x1f/g, '::').trim();
+          if (name) decks.push({ id, name });
+        }
       }
+    } catch {
+      warnings.push('Не удалось разобрать таблицу колод col.decks.');
     }
   }
 
-  // === Notetypes / Models ===
+  // === Notetypes / Models (схема 2.1.45+ с автоматическим fallback на JSON в col.models) ===
   const notetypes: RawAnkiNotetype[] = [];
   if (tableExists(db, 'notetypes') && tableExists(db, 'fields') && tableExists(db, 'templates')) {
-    const ntRows = db.exec('SELECT id, name, config FROM notetypes');
-    const fieldRows = db.exec('SELECT ntid, ord, name FROM fields ORDER BY ntid, ord');
-    const tplRows = db.exec('SELECT ntid, ord, name, config FROM templates ORDER BY ntid, ord');
+    try {
+      const ntRows = db.exec('SELECT id, name, config FROM notetypes');
+      const fieldRows = db.exec('SELECT ntid, ord, name FROM fields ORDER BY ntid, ord');
+      const tplRows = db.exec('SELECT ntid, ord, name, config FROM templates ORDER BY ntid, ord');
 
-    const fieldsByNt = new Map<string, string[]>();
-    if (fieldRows.length > 0) {
-      for (const row of fieldRows[0].values) {
-        const ntid = String(row[0]);
-        const name = String(row[2] ?? '');
-        const list = fieldsByNt.get(ntid) ?? [];
-        list.push(name);
-        fieldsByNt.set(ntid, list);
-      }
-    }
-
-    const tplsByNt = new Map<string, Array<{ ordinal: number; name: string; front: string; back: string }>>();
-    if (tplRows.length > 0) {
-      for (const row of tplRows[0].values) {
-        const ntid = String(row[0]);
-        const ord = Number(row[1]) || 0;
-        const name = String(row[2] ?? '');
-        const cfg = row[3] instanceof Uint8Array ? row[3] : null;
-        let front = '';
-        let back = '';
-        if (cfg && cfg.byteLength > 0) {
-          try {
-            const decoded = parseAnkiTemplateConfigProtobuf(cfg);
-            front = decoded.front;
-            back = decoded.back;
-          } catch {
-            // fallback below
-          }
+      const fieldsByNt = new Map<string, string[]>();
+      if (fieldRows.length > 0) {
+        for (const row of fieldRows[0].values) {
+          const ntid = String(row[0]);
+          const name = String(row[2] ?? '');
+          const list = fieldsByNt.get(ntid) ?? [];
+          list.push(name);
+          fieldsByNt.set(ntid, list);
         }
-        const list = tplsByNt.get(ntid) ?? [];
-        list.push({ ordinal: ord, name, front, back });
-        tplsByNt.set(ntid, list);
       }
-    }
 
-    if (ntRows.length > 0) {
-      for (const row of ntRows[0].values) {
-        const id = String(row[0]);
-        const name = String(row[1] ?? '');
-        const cfg = row[2] instanceof Uint8Array ? row[2] : null;
-        const kind = cfg ? parseAnkiNotetypeKindProtobuf(cfg) : 'normal';
-        const ntFields = fieldsByNt.get(id) ?? ['Front', 'Back'];
-        const ntTpls = tplsByNt.get(id) ?? [];
-        notetypes.push({
-          id,
-          name,
-          kind,
-          fields: ntFields,
-          templates: ntTpls,
-        });
-      }
-    }
-  } else {
-    // Классическая схема (JSON в col.models)
-    const colModelsRes = db.exec('SELECT models FROM col LIMIT 1');
-    if (colModelsRes.length > 0 && colModelsRes[0].values[0]?.[0]) {
-      const modelsJson = JSON.parse(String(colModelsRes[0].values[0][0])) as Record<
+      const tplsByNt = new Map<
         string,
-        {
-          id?: number | string;
-          name?: string;
-          type?: number;
-          flds?: Array<{ name?: string; ord?: number }>;
-          tmpls?: Array<{ name?: string; ord?: number; qfmt?: string; afmt?: string }>;
+        Array<{ ordinal: number; name: string; front: string; back: string }>
+      >();
+      if (tplRows.length > 0) {
+        for (const row of tplRows[0].values) {
+          const ntid = String(row[0]);
+          const ord = Number(row[1]) || 0;
+          const name = String(row[2] ?? '');
+          const cfg = row[3] instanceof Uint8Array ? row[3] : null;
+          let front = '';
+          let back = '';
+          if (cfg && cfg.byteLength > 0) {
+            try {
+              const decoded = parseAnkiTemplateConfigProtobuf(cfg);
+              front = decoded.front;
+              back = decoded.back;
+            } catch {
+              // fallback below
+            }
+          }
+          const list = tplsByNt.get(ntid) ?? [];
+          list.push({ ordinal: ord, name, front, back });
+          tplsByNt.set(ntid, list);
         }
-      >;
-      for (const [key, m] of Object.entries(modelsJson)) {
-        const id = String(m.id ?? key);
-        const sortedFields = [...(m.flds ?? [])]
-          .sort((a, b) => (a.ord ?? 0) - (b.ord ?? 0))
-          .map((f) => String(f.name ?? 'Field'));
-        const sortedTpls = [...(m.tmpls ?? [])]
-          .sort((a, b) => (a.ord ?? 0) - (b.ord ?? 0))
-          .map((t, idx) => ({
-            ordinal: t.ord ?? idx,
-            name: String(t.name ?? `Card ${idx + 1}`),
-            front: String(t.qfmt ?? ''),
-            back: String(t.afmt ?? ''),
-          }));
-        notetypes.push({
-          id,
-          name: String(m.name ?? 'Model'),
-          kind: m.type === 1 ? 'cloze' : 'normal',
-          fields: sortedFields,
-          templates: sortedTpls,
-        });
       }
+
+      if (ntRows.length > 0) {
+        for (const row of ntRows[0].values) {
+          const id = String(row[0]);
+          const name = String(row[1] ?? '');
+          const cfg = row[2] instanceof Uint8Array ? row[2] : null;
+          const kind = cfg ? parseAnkiNotetypeKindProtobuf(cfg) : 'normal';
+          const ntFields = fieldsByNt.get(id) ?? ['Front', 'Back'];
+          const ntTpls = tplsByNt.get(id) ?? [];
+          notetypes.push({
+            id,
+            name,
+            kind,
+            fields: ntFields,
+            templates: ntTpls,
+          });
+        }
+      }
+    } catch {
+      // fallback ниже
+    }
+  }
+  if (notetypes.length === 0) {
+    // Классическая схема (JSON в col.models)
+    try {
+      const colModelsRes = db.exec('SELECT models FROM col LIMIT 1');
+      const rawModels = colModelsRes.length > 0 ? colModelsRes[0].values[0]?.[0] : null;
+      if (rawModels && typeof rawModels === 'string' && rawModels.trim()) {
+        const modelsJson = JSON.parse(stripUtf8Bom(rawModels)) as Record<
+          string,
+          {
+            id?: number | string;
+            name?: string;
+            type?: number;
+            flds?: Array<{ name?: string; ord?: number }>;
+            tmpls?: Array<{ name?: string; ord?: number; qfmt?: string; afmt?: string }>;
+          }
+        >;
+        for (const [key, m] of Object.entries(modelsJson ?? {})) {
+          if (!m || typeof m !== 'object') continue;
+          const id = String(m.id ?? key);
+          const sortedFields = [...(m.flds ?? [])]
+            .sort((a, b) => (a.ord ?? 0) - (b.ord ?? 0))
+            .map((f) => String(f.name ?? 'Field'));
+          const sortedTpls = [...(m.tmpls ?? [])]
+            .sort((a, b) => (a.ord ?? 0) - (b.ord ?? 0))
+            .map((t, idx) => ({
+              ordinal: t.ord ?? idx,
+              name: String(t.name ?? `Card ${idx + 1}`),
+              front: String(t.qfmt ?? ''),
+              back: String(t.afmt ?? ''),
+            }));
+          notetypes.push({
+            id,
+            name: String(m.name ?? 'Model'),
+            kind: m.type === 1 ? 'cloze' : 'normal',
+            fields: sortedFields,
+            templates: sortedTpls,
+          });
+        }
+      }
+    } catch {
+      warnings.push('Не удалось разобрать модели заметок col.models.');
     }
   }
 
@@ -460,25 +520,10 @@ function readAnkiCollectionFromDb(
   };
 }
 
-function chooseCollectionEntry(names: Set<string>): {
-  entryName: string;
-  format: ApkgCollectionFormat;
-} | null {
-  if (names.has('collection.anki21b')) {
-    return { entryName: 'collection.anki21b', format: 'anki21b' };
-  }
-  if (names.has('collection.anki21')) {
-    return { entryName: 'collection.anki21', format: 'anki21' };
-  }
-  if (names.has('collection.anki2')) {
-    return { entryName: 'collection.anki2', format: 'anki2' };
-  }
-  return null;
-}
-
 async function openCollectionFromApkg(
   file: File,
   baseUrl: string,
+  wasmBinary?: ArrayBuffer,
 ): Promise<{
   parsed: ParsedAnkiCollection;
   entrySizes: Map<string, number>;
@@ -488,15 +533,20 @@ async function openCollectionFromApkg(
 
   const { allEntryNames, entrySizes, extracted } = await indexZipEntries(
     file,
-    (name) =>
-      name === 'collection.anki21b' ||
-      name === 'collection.anki21' ||
-      name === 'collection.anki2' ||
-      name === 'media',
+    (name) => {
+      const norm = name.replace(/^\.\//, '').trim().toLowerCase();
+      return (
+        norm === 'collection.anki21b' ||
+        norm === 'collection.anki21' ||
+        norm === 'collection.anki2' ||
+        norm === 'media'
+      );
+    },
   );
 
   const chosen = chooseCollectionEntry(allEntryNames);
   if (!chosen) {
+    extracted.clear();
     throw new Error(
       'Внутри архива не найдена база Anki (collection.anki21b, collection.anki21 или collection.anki2).',
     );
@@ -504,25 +554,32 @@ async function openCollectionFromApkg(
 
   const rawDbBytes = extracted.get(chosen.entryName);
   if (!rawDbBytes) {
+    extracted.clear();
     throw new Error(`Не удалось извлечь ${chosen.entryName} из архива.`);
   }
+
+  const mediaEntryName = Array.from(extracted.keys()).find(
+    (k) => k.replace(/^\.\//, '').trim().toLowerCase() === 'media',
+  );
+  const rawMediaBytes = mediaEntryName ? extracted.get(mediaEntryName) : undefined;
+  extracted.clear();
 
   post({
     type: 'stage',
     message:
-      chosen.format === 'anki21b'
+      chosen.format === 'anki21b' || hasZstdMagic(rawDbBytes)
         ? 'Распаковка Zstandard и загрузка SQLite…'
         : 'Загрузка базы SQLite…',
     percent: 35,
   });
 
-  const dbBytes =
-    chosen.format === 'anki21b' ? maybeDecompressZstd(rawDbBytes) : rawDbBytes;
+  // Всегда проверяем магические байты Zstandard (28 b5 2f fd)
+  const dbBytes = maybeDecompressZstd(rawDbBytes);
 
-  const SQL = await getSqlJs(baseUrl);
+  const SQL = await getSqlJs(baseUrl, wasmBinary);
   const db = new SQL.Database(dbBytes);
   try {
-    const parsed = readAnkiCollectionFromDb(db, chosen.format, extracted.get('media'));
+    const parsed = readAnkiCollectionFromDb(db, chosen.format, rawMediaBytes);
     return { parsed, entrySizes, allEntryNames };
   } finally {
     db.close();
@@ -532,20 +589,30 @@ async function openCollectionFromApkg(
 function buildReverseMediaLookup(mediaMap: Map<string, string>): Map<string, string> {
   const nameToZipKey = new Map<string, string>();
   for (const [zipKey, originalName] of mediaMap.entries()) {
-    nameToZipKey.set(originalName, zipKey);
-    nameToZipKey.set(originalName.toLowerCase(), zipKey);
-    nameToZipKey.set(safeDecodeFilename(originalName), zipKey);
-    nameToZipKey.set(safeDecodeFilename(originalName).toLowerCase(), zipKey);
+    for (const key of buildMediaLookupKeys(originalName)) {
+      if (!nameToZipKey.has(key)) {
+        nameToZipKey.set(key, zipKey);
+      }
+    }
   }
   return nameToZipKey;
+}
+
+function lookupZipKey(reverseMedia: Map<string, string>, name: string): string | undefined {
+  for (const key of buildMediaLookupKeys(name)) {
+    const found = reverseMedia.get(key);
+    if (found) return found;
+  }
+  return undefined;
 }
 
 async function handleAnalyze(
   file: File,
   existingNoteGuids: string[],
   baseUrl: string,
+  wasmBinary?: ArrayBuffer,
 ): Promise<void> {
-  const { parsed, entrySizes } = await openCollectionFromApkg(file, baseUrl);
+  const { parsed, entrySizes } = await openCollectionFromApkg(file, baseUrl, wasmBinary);
   post({ type: 'stage', message: 'Анализ колод и медиафайлов…', percent: 75 });
 
   const existingGuids = new Set(existingNoteGuids);
@@ -581,10 +648,7 @@ async function handleAnalyze(
     const deckMediaKeys = new Set<string>();
     let mediaBytes = 0;
     for (const name of mediaNames) {
-      const key =
-        reverseMedia.get(name) ??
-        reverseMedia.get(safeDecodeFilename(name)) ??
-        reverseMedia.get(name.toLowerCase());
+      const key = lookupZipKey(reverseMedia, name);
       if (key && !deckMediaKeys.has(key)) {
         deckMediaKeys.add(key);
         usedGlobalMediaKeys.add(key);
@@ -636,7 +700,7 @@ async function handleImport(
   options: Extract<ApkgWorkerRequest, { type: 'import' }>['options'],
 ): Promise<void> {
   const nowMs = Date.now();
-  const { parsed } = await openCollectionFromApkg(file, options.baseUrl);
+  const { parsed } = await openCollectionFromApkg(file, options.baseUrl, options.wasmBinary);
   const selectedDeckIds = new Set(options.selectedAnkiDeckIds);
   const notetypeMap = new Map(parsed.notetypes.map((n) => [n.id, n]));
   const reverseMedia = buildReverseMediaLookup(parsed.mediaMap);
@@ -652,10 +716,7 @@ async function handleImport(
   const referencedMediaNames = collectNoteMediaNames(notesToConvert, notetypeMap);
   const zipKeyToNames = new Map<string, string[]>();
   for (const name of referencedMediaNames) {
-    const zipKey =
-      reverseMedia.get(name) ??
-      reverseMedia.get(safeDecodeFilename(name)) ??
-      reverseMedia.get(name.toLowerCase());
+    const zipKey = lookupZipKey(reverseMedia, name);
     if (!zipKey) continue;
     const orig = parsed.mediaMap.get(zipKey) ?? name;
     if (!isSupportedMediaFilename(orig)) continue;
@@ -682,22 +743,24 @@ async function handleImport(
     await extractZipSubset(file, targetKeys, async (zipKey, rawBytes) => {
       const names = zipKeyToNames.get(zipKey) ?? [];
       const primaryName = parsed.mediaMap.get(zipKey) ?? names[0] ?? `${zipKey}.bin`;
-      const decodedBytes =
-        parsed.format === 'anki21b' ? maybeDecompressZstd(rawBytes) : rawBytes;
+      // Проверяем магические байты Zstandard (28 b5 2f fd) у КАЖДОГО отдельного медиафайла
+      const decodedBytes = maybeDecompressZstd(rawBytes);
       const sha256 = await computeSha256Hex(decodedBytes);
       const { ext, mimeType } = detectMediaMime(primaryName);
       const repoPath = buildMediaRepoPath(sha256, ext);
 
       for (const nm of names) {
-        nameToSha256.set(nm, sha256);
-        nameToSha256.set(nm.toLowerCase(), sha256);
+        for (const key of buildMediaLookupKeys(nm)) {
+          nameToSha256.set(key, sha256);
+        }
       }
 
       mediaExtracted++;
       const existingEntry = mediaIndexMap.get(sha256);
       if (existingEntry) {
-        existingEntry.originalNames = Array.from(
-          new Set([...existingEntry.originalNames, ...names]),
+        existingEntry.originalNames = mergeMediaOriginalNames(
+          existingEntry.originalNames,
+          names,
         );
       } else {
         const entry: MediaIndexEntry = {
@@ -706,7 +769,7 @@ async function handleImport(
           ext,
           mimeType,
           size: decodedBytes.byteLength,
-          originalNames: Array.from(new Set(names)),
+          originalNames: mergeMediaOriginalNames([], names),
           createdAt: nowMs,
         };
         mediaIndexMap.set(sha256, entry);
@@ -759,7 +822,7 @@ async function handleImport(
     cardsByNoteId.set(c.nid, list);
   }
 
-  const BATCH_SIZE = 200;
+  const BATCH_SIZE = 80;
   let nextNewOrder = options.maxNewOrder + 1;
   let totalSkipped = 0;
   let totalImportedNotes = 0;
@@ -844,7 +907,7 @@ ctx.onmessage = (event: MessageEvent<ApkgWorkerRequest>) => {
   const msg = event.data;
   const run =
     msg.type === 'analyze'
-      ? handleAnalyze(msg.file, msg.existingNoteGuids, msg.baseUrl)
+      ? handleAnalyze(msg.file, msg.existingNoteGuids, msg.baseUrl, msg.wasmBinary)
       : handleImport(msg.file, msg.options);
 
   run.catch((err) => {

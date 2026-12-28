@@ -1,4 +1,5 @@
 import { parseContentAddressedSha } from '../core';
+import { recordDiagnosticError } from '../services/diagnostics';
 import { getMediaBlob } from '../storage';
 
 export type PlayAudioStatus = 'played' | 'offline_missing' | 'not_found' | 'blocked';
@@ -10,11 +11,18 @@ const MAX_CACHE_URLS = 24;
 const SILENT_WAV_DATA_URL =
   'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
 
+function isExpectedAutoplayBlock(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const name = (err as { name?: string }).name;
+  return name === 'NotAllowedError' || name === 'AbortError';
+}
+
 /**
  * Safari-safe AudioEngine:
  * - переиспользует один HTMLAudioElement, разблокированный на первом жесте пользователя;
  * - воспроизводит Blob из IndexedDB через URL.createObjectURL() (в обход проблем Safari с byte-range и SW);
- * - предзагружает и кэширует objectURL для ближайших 2–3 карточек очереди изучения;
+ * - ведёт подсчёт ссылок (ref-count) на objectURL и строго вызывает URL.revokeObjectURL() при вытеснении/размонтировании;
+ * - предзагружает ближайшие 2–3 карточки очереди изучения;
  * - при отсутствии Blob локально подтягивает файл с GitHub (если подключён remoteLoader).
  */
 class AudioEngine {
@@ -22,8 +30,11 @@ class AudioEngine {
   private audioEl: HTMLAudioElement | null = null;
   private audioCtx: AudioContext | null = null;
   private urlCache = new Map<string, string>(); // sha256 -> objectUrl
+  private refCounts = new Map<string, number>(); // sha256 -> active retained count
   private inflightLoads = new Map<string, Promise<Blob | null>>();
   private remoteLoader: RemoteMediaLoader | null = null;
+  private activeTempPlayUrl: string | null = null;
+  private tempCleanupTimer: number | null = null;
 
   public setRemoteMediaLoader(loader: RemoteMediaLoader | null): void {
     this.remoteLoader = loader;
@@ -39,6 +50,36 @@ class AudioEngine {
       this.audioEl = el;
     }
     return this.audioEl;
+  }
+
+  private revokeActiveTempUrl(): void {
+    if (this.tempCleanupTimer !== null) {
+      window.clearTimeout(this.tempCleanupTimer);
+      this.tempCleanupTimer = null;
+    }
+    if (this.activeTempPlayUrl) {
+      try {
+        URL.revokeObjectURL(this.activeTempPlayUrl);
+      } catch {
+        // ignore
+      }
+      this.activeTempPlayUrl = null;
+    }
+  }
+
+  private evictIfNeeded(): void {
+    if (this.urlCache.size < MAX_CACHE_URLS) return;
+    for (const [key, url] of this.urlCache.entries()) {
+      if (this.urlCache.size < MAX_CACHE_URLS) break;
+      if ((this.refCounts.get(key) ?? 0) > 0) continue;
+      if (this.audioEl && this.audioEl.src === url && !this.audioEl.paused) continue;
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // ignore
+      }
+      this.urlCache.delete(key);
+    }
   }
 
   public unlock(): void {
@@ -96,6 +137,7 @@ class AudioEngine {
         // ignore pause errors
       }
     }
+    this.revokeActiveTempUrl();
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       try {
         window.speechSynthesis.cancel();
@@ -114,13 +156,7 @@ class AudioEngine {
       return existing;
     }
 
-    while (this.urlCache.size >= MAX_CACHE_URLS) {
-      const oldestKey = this.urlCache.keys().next().value;
-      if (!oldestKey) break;
-      const oldestUrl = this.urlCache.get(oldestKey);
-      if (oldestUrl) URL.revokeObjectURL(oldestUrl);
-      this.urlCache.delete(oldestKey);
-    }
+    this.evictIfNeeded();
 
     const url = URL.createObjectURL(blob);
     this.urlCache.set(sha256, url);
@@ -129,7 +165,16 @@ class AudioEngine {
 
   public async resolveMediaBlob(sha256: string): Promise<{ blob: Blob | null; offline: boolean }> {
     const normalized = sha256.toLowerCase();
-    const localBlob = await getMediaBlob(normalized);
+    let localBlob: Blob | null = null;
+    try {
+      localBlob = await getMediaBlob(normalized);
+    } catch (err) {
+      void recordDiagnosticError({
+        stage: 'audio',
+        message: 'Не удалось прочитать медиафайл из IndexedDB.',
+        details: err instanceof Error ? err.message : String(err),
+      });
+    }
     if (localBlob) {
       return { blob: localBlob, offline: false };
     }
@@ -144,9 +189,18 @@ class AudioEngine {
 
     let pending = this.inflightLoads.get(normalized);
     if (!pending) {
-      pending = this.remoteLoader(normalized).finally(() => {
-        this.inflightLoads.delete(normalized);
-      });
+      pending = this.remoteLoader(normalized)
+        .catch((err) => {
+          void recordDiagnosticError({
+            stage: 'audio',
+            message: 'Ошибка удалённой загрузки медиафайла.',
+            details: err instanceof Error ? err.message : String(err),
+          });
+          return null;
+        })
+        .finally(() => {
+          this.inflightLoads.delete(normalized);
+        });
       this.inflightLoads.set(normalized, pending);
     }
 
@@ -157,11 +211,50 @@ class AudioEngine {
   public async getMediaObjectUrl(sha256: string): Promise<string | null> {
     const normalized = sha256.toLowerCase();
     const cached = this.urlCache.get(normalized);
-    if (cached) return cached;
+    if (cached) {
+      // Обновляем позицию LRU
+      this.urlCache.delete(normalized);
+      this.urlCache.set(normalized, cached);
+      return cached;
+    }
 
     const { blob } = await this.resolveMediaBlob(normalized);
     if (!blob) return null;
     return this.setCachedUrl(normalized, blob);
+  }
+
+  /**
+   * Захватывает ссылку на Blob URL (защита от преждевременного revokeObjectURL для смонтированных `<img>`).
+   * Вызывайте `releaseMediaUrl(sha)` при размонтировании компонента.
+   */
+  public async retainMediaUrl(sha256: string): Promise<string | null> {
+    const normalized = sha256.toLowerCase();
+    const url = await this.getMediaObjectUrl(normalized);
+    if (!url) return null;
+    this.refCounts.set(normalized, (this.refCounts.get(normalized) ?? 0) + 1);
+    return url;
+  }
+
+  public releaseMediaUrl(sha256: string): void {
+    const normalized = sha256.toLowerCase();
+    const current = this.refCounts.get(normalized) ?? 0;
+    if (current <= 1) {
+      this.refCounts.delete(normalized);
+      // Если кэш переполнен, освобождаем сразу
+      if (this.urlCache.size > MAX_CACHE_URLS) {
+        const url = this.urlCache.get(normalized);
+        if (url && (!this.audioEl || this.audioEl.src !== url || this.audioEl.paused)) {
+          try {
+            URL.revokeObjectURL(url);
+          } catch {
+            // ignore
+          }
+          this.urlCache.delete(normalized);
+        }
+      }
+    } else {
+      this.refCounts.set(normalized, current - 1);
+    }
   }
 
   /**
@@ -179,28 +272,62 @@ class AudioEngine {
     }
   }
 
+  /**
+   * Освобождает Blob URLs, которые не входят в `keepShas` и не удерживаются активными `<img>`.
+   */
+  public pruneCache(keepShas: Set<string>): void {
+    for (const [sha, url] of Array.from(this.urlCache.entries())) {
+      if (keepShas.has(sha)) continue;
+      if ((this.refCounts.get(sha) ?? 0) > 0) continue;
+      if (this.audioEl && this.audioEl.src === url && !this.audioEl.paused) continue;
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // ignore
+      }
+      this.urlCache.delete(sha);
+    }
+  }
+
+  public clearUnusedCache(): void {
+    this.pruneCache(new Set());
+  }
+
   public async playBlob(blob: Blob): Promise<PlayAudioStatus> {
     this.unlock();
     const el = this.getAudioElement();
     if (!el) return 'blocked';
 
+    this.revokeActiveTempUrl();
     const url = URL.createObjectURL(blob);
+    this.activeTempPlayUrl = url;
+
+    const cleanup = () => {
+      if (this.activeTempPlayUrl === url) {
+        this.revokeActiveTempUrl();
+      }
+    };
+
     try {
       el.pause();
       el.src = url;
       el.muted = false;
       el.currentTime = 0;
+      el.addEventListener('ended', cleanup, { once: true });
+      el.addEventListener('error', cleanup, { once: true });
       await el.play();
-      el.addEventListener(
-        'ended',
-        () => {
-          URL.revokeObjectURL(url);
-        },
-        { once: true },
-      );
+      // Страховочный таймер на случай, если событие ended не сработало на iOS Safari
+      this.tempCleanupTimer = window.setTimeout(cleanup, 120_000);
       return 'played';
-    } catch {
-      URL.revokeObjectURL(url);
+    } catch (err) {
+      cleanup();
+      if (!isExpectedAutoplayBlock(err)) {
+        void recordDiagnosticError({
+          stage: 'audio',
+          message: 'Не удалось воспроизвести аудио Blob.',
+          details: err instanceof Error ? err.message : String(err),
+        });
+      }
       return 'blocked';
     }
   }
@@ -211,6 +338,9 @@ class AudioEngine {
     this.unlock();
     const el = this.getAudioElement();
     if (!el) return 'blocked';
+
+    // Останавливаем предыдущий временный Blob URL (если играл)
+    this.revokeActiveTempUrl();
 
     // Быстрый путь: если objectURL уже предзагружен — play() вызывается синхронно!
     const cachedUrl = this.urlCache.get(normalized);
@@ -224,7 +354,14 @@ class AudioEngine {
         el.currentTime = 0;
         await el.play();
         return 'played';
-      } catch {
+      } catch (err) {
+        if (!isExpectedAutoplayBlock(err)) {
+          void recordDiagnosticError({
+            stage: 'audio',
+            message: 'Ошибка воспроизведения кэшированного аудио.',
+            details: err instanceof Error ? err.message : String(err),
+          });
+        }
         return 'blocked';
       }
     }
@@ -242,13 +379,20 @@ class AudioEngine {
       el.currentTime = 0;
       await el.play();
       return 'played';
-    } catch {
+    } catch (err) {
+      if (!isExpectedAutoplayBlock(err)) {
+        void recordDiagnosticError({
+          stage: 'audio',
+          message: 'Ошибка воспроизведения аудио.',
+          details: err instanceof Error ? err.message : String(err),
+        });
+      }
       return 'blocked';
     }
   }
 
   /**
-   * Проигрывает список ссылок `[sound:...]` (последовательно или первую доступную).
+   * Проигрывает только первую доступную ссылку `[sound:...]` (без одновременного наложения).
    */
   public async playRefs(refs: string[]): Promise<PlayAudioStatus> {
     if (refs.length === 0) return 'not_found';
@@ -283,11 +427,18 @@ class AudioEngine {
   }
 
   public clearCache(): void {
-    for (const url of this.urlCache.values()) {
-      URL.revokeObjectURL(url);
+    this.stop();
+    for (const [sha, url] of Array.from(this.urlCache.entries())) {
+      if ((this.refCounts.get(sha) ?? 0) > 0) continue;
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // ignore
+      }
+      this.urlCache.delete(sha);
     }
-    this.urlCache.clear();
   }
 }
 
 export const audioEngine = new AudioEngine();
+

@@ -5,6 +5,11 @@ import path from 'path';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
+const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, 'package.json'), 'utf8')) as {
+  version?: string;
+};
+const BUILD_VERSION = `${pkg.version ?? '1.0.0'}-${Date.now().toString(36)}`;
+
 export default defineConfig(() => {
   return {
     base: './',
@@ -56,11 +61,32 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
+          cacheId: `karta-${BUILD_VERSION}`,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,wasm}'],
           maximumFileSizeToCacheInBytes: 4 * 1024 * 1024,
           cleanupOutdatedCaches: true,
-          navigateFallbackDenylist: [/\/library\//, /sql-wasm\.wasm$/, /\.apkg(\?|$)/i],
+          // Никогда не подменяем .wasm/.js/.css/.json/картинки/воркеры файлом index.html
+          navigateFallback: null,
+          navigateFallbackDenylist: [
+            /\/library\//,
+            /\.(wasm|js|mjs|cjs|css|json|map|apkg|png|jpg|jpeg|gif|webp|svg|ico|mp3|ogg|wav|m4a|flac|woff|woff2)(\?.*)?$/i,
+          ],
           runtimeCaching: [
+            {
+              urlPattern: ({request}) => request.mode === 'navigate',
+              handler: 'NetworkFirst',
+              options: {
+                cacheName: `karta-html-${BUILD_VERSION}`,
+                networkTimeoutSeconds: 5,
+                expiration: {
+                  maxEntries: 5,
+                  maxAgeSeconds: 60 * 60 * 24 * 7,
+                },
+                cacheableResponse: {
+                  statuses: [200],
+                },
+              },
+            },
             {
               urlPattern: /^https:\/\/api\.github\.com\/.*/i,
               handler: 'NetworkOnly',
@@ -75,6 +101,10 @@ export default defineConfig(() => {
             },
             {
               urlPattern: /^https:\/\/github\.com\/.*\/releases\/download\/.*/i,
+              handler: 'NetworkOnly',
+            },
+            {
+              urlPattern: /^https:\/\/(ankiweb\.net|ankiuser\.net)\/.*/i,
               handler: 'NetworkOnly',
             },
             {

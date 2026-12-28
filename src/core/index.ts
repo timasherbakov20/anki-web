@@ -9,3 +9,5 @@ export * from './sync';
 export * from './apkg';
 export * from './library';
 export * from './version';
+export * from './base64';
+export * from './diagnostics';
