@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  BookOpen,
   ChevronDown,
   ChevronRight,
   FolderPlus,
@@ -190,18 +191,30 @@ export const DecksScreen: React.FC<DecksScreenProps> = ({ onNavigate, onOpenConf
             }}
           >
             <div style={{ minWidth: 0 }}>
-              <div
-                style={{
-                  fontSize: depth === 0 ? 15 : 14,
-                  fontWeight: depth === 0 ? 600 : 500,
-                  color: 'var(--text-primary)',
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                }}
-              >
-                {deck.name}
-              </div>
+                <div
+                  style={{
+                    fontSize: depth === 0 ? 15 : 14,
+                    fontWeight: depth === 0 ? 600 : 500,
+                    color: 'var(--text-primary)',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {deck.name}
+                  {deck.source && (
+                    <span
+                      style={{
+                        marginLeft: 8,
+                        fontSize: 11,
+                        fontWeight: 500,
+                        color: 'var(--accent)',
+                      }}
+                    >
+                      Подписка v{deck.source.remoteVersion}
+                    </span>
+                  )}
+                </div>
               {deck.description && (
                 <div
                   className="hidden sm:block"
@@ -372,14 +385,24 @@ export const DecksScreen: React.FC<DecksScreenProps> = ({ onNavigate, onOpenConf
           </div>
         </div>
 
-        <button
-          type="button"
-          className="btn btn-primary"
-          onClick={() => setShowCreate(true)}
-        >
-          <FolderPlus size={17} />
-          <span>Новая колода</span>
-        </button>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={() => onNavigate({ name: 'library' })}
+          >
+            <BookOpen size={17} />
+            <span>Библиотека</span>
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => setShowCreate(true)}
+          >
+            <FolderPlus size={17} />
+            <span>Новая колода</span>
+          </button>
+        </div>
       </header>
 
       {/* Search Bar */}

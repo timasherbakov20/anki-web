@@ -1,0 +1,100 @@
+{
+  "schemaVersion": 1,
+  "libraryId": "karta-demo-library",
+  "deckId": "en-travel",
+  "version": "1.0.0",
+  "title": "Английский для путешествий",
+  "description": "Живые фразы для аэропорта, отеля и ресторана с примерами в контексте.",
+  "hasAudio": false,
+  "notes": [
+    {
+      "remoteId": "tr-1",
+      "noteTypeId": "nt-basic-reversed",
+      "fields": {
+        "Front": "boarding pass",
+        "Back": "посадочный талон",
+        "Example": "Please have your boarding pass and passport ready.",
+        "Note": "В аэропорту часто говорят <i>mobile boarding pass</i>."
+      },
+      "tags": ["аэропорт"]
+    },
+    {
+      "remoteId": "tr-2",
+      "noteTypeId": "nt-basic-reversed",
+      "fields": {
+        "Front": "carry-on luggage",
+        "Back": "ручная кладь",
+        "Example": "Does this backpack count as carry-on luggage?",
+        "Note": "В Британии также говорят <i>hand luggage</i>."
+      },
+      "tags": ["аэропорт", "багаж"]
+    },
+    {
+      "remoteId": "tr-3",
+      "noteTypeId": "nt-basic-reversed",
+      "fields": {
+        "Front": "layover",
+        "Back": "пересадка (ожидание между рейсами)",
+        "Example": "We have a three-hour layover in Istanbul.",
+        "Note": "Короткая пересадка также называется <i>connection</i>."
+      },
+      "tags": ["аэропорт"]
+    },
+    {
+      "remoteId": "tr-4",
+      "noteTypeId": "nt-basic-reversed",
+      "fields": {
+        "Front": "late check-out",
+        "Back": "поздний выезд из отеля",
+        "Example": "Is it possible to request a late check-out until 2 PM?",
+        "Note": "Антоним: <i>early check-in</i>."
+      },
+      "tags": ["отель"]
+    },
+    {
+      "remoteId": "tr-5",
+      "noteTypeId": "nt-basic",
+      "fields": {
+        "Front": "Could we have the check, please?",
+        "Back": "Можно нам счёт, пожалуйста?",
+        "Example": "Excuse me, could we have the check, please?",
+        "Note": "В Великобритании чаще говорят <i>bill</i> вместо <i>check</i>."
+      },
+      "tags": ["ресторан"]
+    },
+    {
+      "remoteId": "tr-6",
+      "noteTypeId": "nt-basic",
+      "fields": {
+        "Front": "Is service included?",
+        "Back": "Чаевые (обслуживание) включены в счёт?",
+        "Example": "Wait — is service included in this total?",
+        "Note": "Удобно спрашивать перед оплатой картой."
+      },
+      "tags": ["ресторан"]
+    },
+    {
+      "remoteId": "tr-7",
+      "noteTypeId": "nt-basic",
+      "fields": {
+        "Front": "Which platform does the train leave from?",
+        "Back": "С какой платформы отправляется поезд?",
+        "Example": "Excuse me, which platform does the express train leave from?",
+        "Note": "Также: <i>track</i> в США."
+      },
+      "tags": ["транспорт"]
+    },
+    {
+      "remoteId": "tr-8",
+      "noteTypeId": "nt-basic",
+      "fields": {
+        "Front": "Do you take contactless cards?",
+        "Back": "Вы принимаете бесконтактную оплату?",
+        "Example": "Hi, do you take contactless cards or Apple Pay?",
+        "Note": "Короткий вариант: <i>Tap to pay?</i>"
+      },
+      "tags": ["оплата"]
+    }
+  ],
+  "updatedAt": 1735300000000
+}

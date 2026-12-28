@@ -1,5 +1,5 @@
 import React from 'react';
-import { BarChart3, Layers, PlusCircle, Settings } from 'lucide-react';
+import { BarChart3, BookOpen, Layers, PlusCircle, Settings } from 'lucide-react';
 import type { AppRoute } from '../hooks/useHashRoute';
 import { useApp } from '../state/AppContext';
 import { computeTodayStats } from '../core';
@@ -12,12 +12,22 @@ interface NavigationProps {
   onOpenConflicts?: () => void;
 }
 
-const NAV_ITEMS: Array<{
-  id: 'decks' | 'add' | 'stats' | 'settings';
+type NavItem = {
+  id: 'decks' | 'library' | 'add' | 'stats' | 'settings';
   label: string;
   route: AppRoute;
   Icon: React.ComponentType<{ size?: number; strokeWidth?: number }>;
-}> = [
+};
+
+const SIDEBAR_ITEMS: NavItem[] = [
+  { id: 'decks', label: 'Колоды', route: { name: 'decks' }, Icon: Layers },
+  { id: 'library', label: 'Библиотека', route: { name: 'library' }, Icon: BookOpen },
+  { id: 'add', label: 'Добавить', route: { name: 'add' }, Icon: PlusCircle },
+  { id: 'stats', label: 'Статистика', route: { name: 'stats' }, Icon: BarChart3 },
+  { id: 'settings', label: 'Настройки', route: { name: 'settings' }, Icon: Settings },
+];
+
+const NAV_ITEMS: NavItem[] = [
   { id: 'decks', label: 'Колоды', route: { name: 'decks' }, Icon: Layers },
   { id: 'add', label: 'Добавить', route: { name: 'add' }, Icon: PlusCircle },
   { id: 'stats', label: 'Статистика', route: { name: 'stats' }, Icon: BarChart3 },
@@ -53,7 +63,7 @@ export const SidebarNav: React.FC<NavigationProps> = ({ route, onNavigate, onOpe
       </div>
 
       <nav style={{ display: 'flex', flexDirection: 'column', gap: 4, flex: 1 }}>
-        {NAV_ITEMS.map(({ id, label, route: target, Icon }) => {
+        {SIDEBAR_ITEMS.map(({ id, label, route: target, Icon }) => {
           const active = route.name === id;
           return (
             <button

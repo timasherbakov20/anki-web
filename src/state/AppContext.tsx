@@ -8,7 +8,9 @@ import React, {
   useState,
 } from 'react';
 import {
+  buildLibraryInstallBatch,
   computeQueueCounts,
+  computeSubscriptionUpdate,
   createId,
   createInitialCardState,
   expectedCardOrdinals,
@@ -21,6 +23,9 @@ import {
   type CardState,
   type Deck,
   type FullBackupDocument,
+  type LibraryDeckDocument,
+  type LibraryInstallMode,
+  type LibrarySubscriptionUpdateResult,
   type MediaIndexEntry,
   type MetaDocument,
   type Note,
@@ -158,6 +163,18 @@ interface AppContextValue {
     cards: CardState[];
     mediaIndexEntries: MediaIndexEntry[];
   }) => Promise<void>;
+  // === Stage 3.2 Public Deck Library ===
+  installLibraryDeck: (input: {
+    doc: LibraryDeckDocument;
+    libraryUrl: string;
+    mode: LibraryInstallMode;
+    mediaIndexEntries?: MediaIndexEntry[];
+  }) => Promise<Deck | null>;
+  applyLibrarySubscriptionUpdate: (input: {
+    deckId: string;
+    doc: LibraryDeckDocument;
+    mediaIndexEntries?: MediaIndexEntry[];
+  }) => Promise<LibrarySubscriptionUpdateResult | null>;
   triggerSyncDirty: () => void;
 }
 
@@ -1187,6 +1204,137 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [],
   );
 
+  const installLibraryDeck = useCallback(
+    async (input: {
+      doc: LibraryDeckDocument;
+      libraryUrl: string;
+      mode: LibraryInstallMode;
+      mediaIndexEntries?: MediaIndexEntry[];
+    }): Promise<Deck | null> => {
+      const snap = snapshotRef.current;
+      if (!snap) return null;
+      const presetId = snap.meta.settings.defaultPresetId || snap.meta.presets[0].id;
+      const preset = snap.meta.presets.find((p) => p.id === presetId) ?? snap.meta.presets[0];
+      const maxNewOrder = snap.cards.reduce((acc, c) => Math.max(acc, c.newOrder ?? 0), 0);
+
+      const batch = buildLibraryInstallBatch({
+        doc: input.doc,
+        libraryUrl: input.libraryUrl,
+        mode: input.mode,
+        existingNoteTypes: snap.meta.noteTypes,
+        presetId: preset.id,
+        startingEase: preset.startingEase,
+        sortOrder: snap.meta.decks.length,
+        existingMaxNewOrder: maxNewOrder,
+      });
+
+      await applyApkgImportBatch({
+        decks: [batch.deck],
+        noteTypes: batch.noteTypes,
+        notes: batch.notes,
+        cards: batch.cards,
+        mediaIndexEntries: input.mediaIndexEntries ?? [],
+      });
+
+      showToast(
+        input.mode === 'subscribe'
+          ? `Подписка оформлена: «${batch.deck.name}» (${batch.cards.length} карт.)`
+          : `Добавлена копия: «${batch.deck.name}» (${batch.cards.length} карт.)`,
+      );
+      markDirty();
+      return batch.deck;
+    },
+    [applyApkgImportBatch, showToast, markDirty],
+  );
+
+  const applyLibrarySubscriptionUpdate = useCallback(
+    async (input: {
+      deckId: string;
+      doc: LibraryDeckDocument;
+      mediaIndexEntries?: MediaIndexEntry[];
+    }): Promise<LibrarySubscriptionUpdateResult | null> => {
+      const snap = snapshotRef.current;
+      if (!snap) return null;
+      const deck = snap.meta.decks.find((d) => d.id === input.deckId);
+      if (!deck?.source) return null;
+
+      const preset =
+        snap.meta.presets.find((p) => p.id === deck.presetId) ?? snap.meta.presets[0];
+      const maxNewOrder = snap.cards.reduce((acc, c) => Math.max(acc, c.newOrder ?? 0), 0);
+
+      const diff = computeSubscriptionUpdate({
+        deck,
+        doc: input.doc,
+        existingNotes: snap.notes,
+        existingCards: snap.cards,
+        existingNoteTypes: snap.meta.noteTypes,
+        startingEase: preset.startingEase,
+        existingMaxNewOrder: maxNewOrder,
+      });
+
+      const ntMap = new Map(snap.meta.noteTypes.map((nt) => [nt.id, nt]));
+      for (const nt of diff.noteTypesToUpsert) ntMap.set(nt.id, nt);
+
+      const mediaIndex: Record<string, MediaIndexEntry> = {
+        ...(snap.meta.mediaIndex ?? {}),
+      };
+      for (const entry of input.mediaIndexEntries ?? []) {
+        const prev = mediaIndex[entry.sha256];
+        mediaIndex[entry.sha256] = prev
+          ? {
+              ...prev,
+              originalNames: Array.from(new Set([...prev.originalNames, ...entry.originalNames])),
+            }
+          : entry;
+      }
+
+      const nextMeta: MetaDocument = {
+        ...snap.meta,
+        isDemoSeed: false,
+        decks: snap.meta.decks.map((d) => (d.id === deck.id ? diff.updatedDeck : d)),
+        noteTypes: Array.from(ntMap.values()),
+        ...(Object.keys(mediaIndex).length > 0 ? { mediaIndex } : {}),
+        updatedAt: Date.now(),
+      };
+
+      const changedNotes = [...diff.notesToUpdate, ...diff.newNotes];
+      await saveApkgImportBatch({
+        meta: nextMeta,
+        notes: changedNotes,
+        cards: diff.newCards,
+      });
+
+      const updatedNoteMap = new Map(diff.notesToUpdate.map((n) => [n.id, n]));
+      const nextNotes = [
+        ...snap.notes.map((n) => updatedNoteMap.get(n.id) ?? n),
+        ...diff.newNotes,
+      ];
+      const nextCards = [...snap.cards, ...diff.newCards];
+
+      snapshotRef.current = {
+        ...snap,
+        meta: nextMeta,
+        notes: nextNotes,
+        cards: nextCards,
+      };
+      setMeta(nextMeta);
+      setNotes(nextNotes);
+      setCards(nextCards);
+
+      if (diff.updatedCount > 0 || diff.addedCount > 0) {
+        showToast(
+          `Обновлено: ${diff.updatedCount}, добавлено: ${diff.addedCount} (прогресс сохранён)`,
+        );
+        markDirty();
+      } else {
+        showToast(`«${deck.name}» уже актуальна (v${input.doc.version})`);
+      }
+
+      return diff;
+    },
+    [showToast, markDirty],
+  );
+
   const value = useMemo<AppContextValue>(
     () => ({
       ready,
@@ -1232,6 +1380,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       resolveFirstConnect,
       resolveConflict,
       applyApkgImportBatch,
+      installLibraryDeck,
+      applyLibrarySubscriptionUpdate,
       triggerSyncDirty: markDirty,
     }),
     [
@@ -1277,6 +1427,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       resolveFirstConnect,
       resolveConflict,
       applyApkgImportBatch,
+      installLibraryDeck,
+      applyLibrarySubscriptionUpdate,
       markDirty,
     ],
   );

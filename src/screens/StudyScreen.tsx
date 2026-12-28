@@ -359,7 +359,8 @@ export const StudyScreen: React.FC<StudyScreenProps> = ({ deckId, onNavigate }) 
   return (
     <div
       style={{
-        minHeight: '100dvh',
+        height: '100dvh',
+        overflow: 'hidden',
         display: 'flex',
         flexDirection: 'column',
         backgroundColor: 'var(--bg-canvas)',
@@ -495,13 +496,15 @@ export const StudyScreen: React.FC<StudyScreenProps> = ({ deckId, onNavigate }) 
         </div>
       </header>
 
-      {/* Main Card Area */}
+      {/* Main Card Area (scrollable independently so footer rating buttons stay pinned) */}
       <main
         style={{
           flex: 1,
+          minHeight: 0,
+          overflowY: 'auto',
+          WebkitOverflowScrolling: 'touch',
           display: 'flex',
           flexDirection: 'column',
-          justifyContent: 'center',
           alignItems: 'center',
           width: '100%',
           maxWidth: 740,
@@ -550,7 +553,8 @@ export const StudyScreen: React.FC<StudyScreenProps> = ({ deckId, onNavigate }) 
             onTouchEnd={onTouchEnd}
             style={{
               width: '100%',
-              minHeight: 340,
+              minHeight: 300,
+              margin: 'auto 0',
               padding: '28px 24px',
               display: 'flex',
               flexDirection: 'column',

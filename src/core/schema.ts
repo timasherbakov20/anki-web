@@ -61,6 +61,16 @@ export interface Sm2Preset {
   updatedAt: number;
 }
 
+export interface DeckSource {
+  libraryId: string;
+  /** URL каталога index.json (относительный ./library/index.json или https://...) */
+  libraryUrl: string;
+  remoteDeckId: string;
+  remoteVersion: string;
+  subscribedAt: number;
+  lastCheckedAt?: number;
+}
+
 export interface Deck {
   id: string;
   name: string;
@@ -68,6 +78,8 @@ export interface Deck {
   presetId: string;
   description?: string;
   sortOrder: number;
+  /** Признак подписки на колоду из публичной библиотеки */
+  source?: DeckSource;
   createdAt: number;
   updatedAt: number;
 }
@@ -158,6 +170,8 @@ export interface AppSettings {
   autoPlayAudio: boolean;
   /** Автовоспроизведение аудио при показе обратной стороны карточки */
   autoPlayAudioBack?: boolean;
+  /** Пользовательские URL публичных каталогов index.json (https://...) */
+  customLibraryUrls?: string[];
   updatedAt: number;
 }
 

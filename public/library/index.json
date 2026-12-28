@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "libraryId": "karta-demo-library",
+  "title": "Каталог «Карта»",
+  "description": "Небольшие готовые колоды без авторизации. Можно добавить как копию или подписаться на обновления.",
+  "updatedAt": 1735300000000,
+  "decks": [
+    {
+      "id": "en-travel",
+      "title": "Английский для путешествий",
+      "description": "Живые фразы для аэропорта, отеля и ресторана с примерами в контексте.",
+      "language": "EN / RU",
+      "version": "1.0.0",
+      "cardCount": 12,
+      "noteCount": 8,
+      "hasAudio": false,
+      "deckUrl": "./decks/en-travel.json",
+      "tags": ["английский", "путешествия"],
+      "updatedAt": 1735300000000
+    },
+    {
+      "id": "web-basics",
+      "title": "Основы HTTP и браузера",
+      "description": "Короткий справочник по статусам HTTP, кэшированию и Service Worker с карточками с пропусками (Cloze).",
+      "language": "RU",
+      "version": "1.0.0",
+      "cardCount": 6,
+      "noteCount": 6,
+      "hasAudio": false,
+      "deckUrl": "./decks/web-basics.json",
+      "tags": ["веб", "http", "pwa"],
+      "updatedAt": 1735300000000
+    }
+  ]
+}

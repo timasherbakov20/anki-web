@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 
 export type AppRoute =
   | { name: 'decks' }
+  | { name: 'library' }
   | { name: 'study'; deckId: string }
   | { name: 'add'; noteId?: string; presetDeckId?: string }
   | { name: 'stats' }
@@ -12,6 +13,9 @@ function parseHash(rawHash: string): AppRoute {
   const [pathPart, queryPart] = cleaned.split('?');
   const segments = pathPart.split('/').filter(Boolean);
 
+  if (segments[0] === 'library') {
+    return { name: 'library' };
+  }
   if (segments[0] === 'study' && segments[1]) {
     return { name: 'study', deckId: decodeURIComponent(segments[1]) };
   }
@@ -34,6 +38,8 @@ export function routeToHash(route: AppRoute): string {
   switch (route.name) {
     case 'decks':
       return '#/decks';
+    case 'library':
+      return '#/library';
     case 'study':
       return `#/study/${encodeURIComponent(route.deckId)}`;
     case 'add': {

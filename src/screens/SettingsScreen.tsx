@@ -1,7 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Download, RotateCcw, Upload } from 'lucide-react';
-import type { Sm2Preset, ThemeMode } from '../core';
+import { Download, Plus, RefreshCw, RotateCcw, Trash2, Upload } from 'lucide-react';
+import {
+  DEFAULT_LIBRARY_URL,
+  validateLibraryUrl,
+  type Sm2Preset,
+  type ThemeMode,
+} from '../core';
 import type { AppRoute } from '../hooks/useHashRoute';
+import { usePWAUpdate } from '../hooks/usePWAUpdate';
 import { useApp } from '../state/AppContext';
 import { PWAInstallButton } from '../components/PWAInstallButton';
 import { GitHubSyncSection } from '../components/GitHubSyncSection';
@@ -29,6 +35,9 @@ export const SettingsScreen: React.FC<{
   const [presetDraft, setPresetDraft] = useState<Sm2Preset | null>(null);
   const [backupError, setBackupError] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [newCatalogUrl, setNewCatalogUrl] = useState('');
+  const [catalogUrlError, setCatalogUrlError] = useState<string | null>(null);
+  const { appVersion, needRefresh, checking, checkForUpdates, updateApp } = usePWAUpdate();
 
   useEffect(() => {
     if (!activePreset) return;
@@ -483,6 +492,153 @@ export const SettingsScreen: React.FC<{
 
       {/* Stage 3.1: 3-step .apkg Import & Background Media Upload */}
       <ApkgImportSection onNavigate={onNavigate} />
+
+      {/* Stage 3.2: Public Library Sources */}
+      <section className="surface-card" style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 14 }}>
+        <div>
+          <h2 style={{ margin: 0, fontSize: 16, fontWeight: 700 }}>Источники публичной библиотеки</h2>
+          <p style={{ margin: '4px 0 0', fontSize: 12, color: 'var(--text-muted)' }}>
+            Подключение статических каталогов <code>index.json</code> с GitHub Pages или любого публичного <code>https://</code> адреса (без PAT).
+          </p>
+        </div>
+
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              padding: '10px 12px',
+              borderRadius: 10,
+              backgroundColor: 'var(--bg-canvas)',
+              border: '1px solid var(--border-subtle)',
+              fontSize: 13,
+            }}
+          >
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontWeight: 600 }}>Встроенный каталог</div>
+              <div className="mono" style={{ fontSize: 12, color: 'var(--text-muted)', overflowWrap: 'anywhere' }}>
+                {DEFAULT_LIBRARY_URL}
+              </div>
+            </div>
+            <span style={{ fontSize: 12, color: 'var(--text-muted)', flexShrink: 0 }}>По умолчанию</span>
+          </div>
+
+          {(settings.customLibraryUrls ?? []).map((url) => (
+            <div
+              key={url}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+                padding: '10px 12px',
+                borderRadius: 10,
+                backgroundColor: 'var(--bg-canvas)',
+                border: '1px solid var(--border-subtle)',
+                fontSize: 13,
+              }}
+            >
+              <span className="mono" style={{ fontSize: 12, overflowWrap: 'anywhere' }}>
+                {url}
+              </span>
+              <button
+                type="button"
+                className="icon-btn"
+                style={{ width: 34, height: 34, color: 'var(--text-muted)' }}
+                aria-label={`Удалить источник ${url}`}
+                onClick={() => {
+                  const next = (settings.customLibraryUrls ?? []).filter((u) => u !== url);
+                  void updateSettings({ customLibraryUrls: next });
+                  showToast('Источник удалён');
+                }}
+              >
+                <Trash2 size={15} />
+              </button>
+            </div>
+          ))}
+        </div>
+
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            const res = validateLibraryUrl(newCatalogUrl);
+            if (!res.ok) {
+              setCatalogUrlError(res.error);
+              return;
+            }
+            const existing = settings.customLibraryUrls ?? [];
+            if (res.url === DEFAULT_LIBRARY_URL || existing.includes(res.url)) {
+              setCatalogUrlError('Этот каталог уже добавлен.');
+              return;
+            }
+            setCatalogUrlError(null);
+            void updateSettings({ customLibraryUrls: [...existing, res.url] });
+            setNewCatalogUrl('');
+            showToast('Источник библиотеки добавлен');
+          }}
+          style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}
+        >
+          <input
+            type="url"
+            className="field-input"
+            style={{ flex: '1 1 260px' }}
+            placeholder="https://user.github.io/karta-library/index.json"
+            aria-label="URL публичного каталога index.json"
+            value={newCatalogUrl}
+            onChange={(e) => {
+              setNewCatalogUrl(e.target.value);
+              if (catalogUrlError) setCatalogUrlError(null);
+            }}
+          />
+          <button type="submit" className="btn btn-secondary">
+            <Plus size={16} />
+            <span>Добавить</span>
+          </button>
+        </form>
+        {catalogUrlError && (
+          <div role="alert" style={{ fontSize: 13, color: 'var(--rate-again)' }}>
+            {catalogUrlError}
+          </div>
+        )}
+      </section>
+
+      {/* Stage 3.2: App Version & Safe SW Update Check */}
+      <section className="surface-card" style={{ padding: 20, display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+        <div>
+          <h2 style={{ margin: 0, fontSize: 16, fontWeight: 700 }}>О приложении</h2>
+          <div className="tnum" style={{ marginTop: 4, fontSize: 13, color: 'var(--text-secondary)' }}>
+            Версия {appVersion} · схема данных v1
+          </div>
+        </div>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+          {needRefresh && (
+            <button type="button" className="btn btn-primary" onClick={() => void updateApp()}>
+              <RefreshCw size={15} />
+              <span>Обновить сейчас</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={checking}
+            onClick={async () => {
+              const res = await checkForUpdates();
+              if (res === 'update_found') {
+                showToast('Доступна новая версия — нажмите «Обновить сейчас»');
+              } else if (res === 'up_to_date') {
+                showToast('У вас установлена последняя версия');
+              } else {
+                showToast('Проверка обновлений доступна на опубликованном сайте (HTTPS)');
+              }
+            }}
+          >
+            <RefreshCw size={15} className={checking ? 'animate-spin' : undefined} />
+            <span>{checking ? 'Проверка…' : 'Проверить обновления'}</span>
+          </button>
+        </div>
+      </section>
     </div>
   );
 };

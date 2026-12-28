@@ -4,9 +4,11 @@ import { ConflictModal } from './components/ConflictModal';
 import { FirstConnectModal } from './components/FirstConnectModal';
 import { MediaUploadBanner } from './components/MediaUploadBanner';
 import { BottomTabBar, SidebarNav } from './components/Navigation';
+import { PWAUpdateBanner } from './components/PWAUpdateBanner';
 import { useHashRoute } from './hooks/useHashRoute';
 import { AddBrowseScreen } from './screens/AddBrowseScreen';
 import { DecksScreen } from './screens/DecksScreen';
+import { LibraryScreen } from './screens/LibraryScreen';
 import { SettingsScreen } from './screens/SettingsScreen';
 import { StudyScreen } from './screens/StudyScreen';
 import { StatsScreen } from './screens/StatsScreen';
@@ -142,6 +144,7 @@ const AppShell: React.FC = () => {
               {route.name === 'decks' && (
                 <DecksScreen onNavigate={navigate} onOpenConflicts={openConflicts} />
               )}
+              {route.name === 'library' && <LibraryScreen onNavigate={navigate} />}
               {route.name === 'add' && (
                 <AddBrowseScreen
                   editNoteId={route.noteId}
@@ -164,6 +167,7 @@ const AppShell: React.FC = () => {
         hidden={route.name === 'settings'}
         onOpenSettings={() => navigate({ name: 'settings' })}
       />
+      <PWAUpdateBanner hidden={route.name === 'study'} />
       <FirstConnectModal />
       <ConflictModal open={conflictModalOpen} onClose={() => setConflictModalOpen(false)} />
 
