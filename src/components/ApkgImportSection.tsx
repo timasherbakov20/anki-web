@@ -28,6 +28,9 @@ import { useMediaUpload } from '../state/MediaUploadContext';
 
 interface ApkgImportSectionProps {
   onNavigate?: (next: AppRoute) => void;
+  externalFile?: { file: File; token: number } | null;
+  fileInputTriggerToken?: number;
+  onClearExternalFile?: () => void;
 }
 
 type WizardStep = 1 | 2 | 3;
@@ -39,7 +42,12 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} МБ`;
 }
 
-export const ApkgImportSection: React.FC<ApkgImportSectionProps> = ({ onNavigate }) => {
+export const ApkgImportSection: React.FC<ApkgImportSectionProps> = ({
+  onNavigate,
+  externalFile,
+  fileInputTriggerToken,
+  onClearExternalFile,
+}) => {
   const {
     meta,
     notes,
@@ -122,11 +130,7 @@ export const ApkgImportSection: React.FC<ApkgImportSectionProps> = ({ onNavigate
     return worker;
   };
 
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-
+  const analyzeApkgFile = (file: File) => {
     setSelectedFile(file);
     setAnalysis(null);
     setError(null);
@@ -169,6 +173,33 @@ export const ApkgImportSection: React.FC<ApkgImportSectionProps> = ({ onNavigate
     };
     worker.postMessage(req);
   };
+
+  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    analyzeApkgFile(file);
+  };
+
+  const lastExternalTokenRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (externalFile && externalFile.token !== lastExternalTokenRef.current) {
+      lastExternalTokenRef.current = externalFile.token;
+      analyzeApkgFile(externalFile.file);
+    }
+  }, [externalFile]);
+
+  const lastTriggerTokenRef = useRef<number>(fileInputTriggerToken ?? 0);
+  useEffect(() => {
+    if (
+      typeof fileInputTriggerToken === 'number' &&
+      fileInputTriggerToken > 0 &&
+      fileInputTriggerToken !== lastTriggerTokenRef.current
+    ) {
+      lastTriggerTokenRef.current = fileInputTriggerToken;
+      fileInputRef.current?.click();
+    }
+  }, [fileInputTriggerToken]);
 
   const toggleDeck = (ankiDeckId: string) => {
     setSelectedDeckIds((prev) => {
@@ -320,6 +351,7 @@ export const ApkgImportSection: React.FC<ApkgImportSectionProps> = ({ onNavigate
     setStageMessage('');
     setStagePercent(0);
     setStep(1);
+    onClearExternalFile?.();
   };
 
   const hasGitHub = Boolean(syncConfig?.token && syncConfig.owner && syncConfig.repo);

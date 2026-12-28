@@ -59,7 +59,7 @@ export default defineConfig(() => {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,wasm}'],
           maximumFileSizeToCacheInBytes: 4 * 1024 * 1024,
           cleanupOutdatedCaches: true,
-          navigateFallbackDenylist: [/\/library\//, /sql-wasm\.wasm$/],
+          navigateFallbackDenylist: [/\/library\//, /sql-wasm\.wasm$/, /\.apkg(\?|$)/i],
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/api\.github\.com\/.*/i,
@@ -67,6 +67,18 @@ export default defineConfig(() => {
             },
             {
               urlPattern: /^https:\/\/raw\.githubusercontent\.com\/.*/i,
+              handler: 'NetworkOnly',
+            },
+            {
+              urlPattern: /^https:\/\/raw\.github\.com\/.*/i,
+              handler: 'NetworkOnly',
+            },
+            {
+              urlPattern: /^https:\/\/github\.com\/.*\/releases\/download\/.*/i,
+              handler: 'NetworkOnly',
+            },
+            {
+              urlPattern: /\.apkg(\?.*)?$/i,
               handler: 'NetworkOnly',
             },
             {

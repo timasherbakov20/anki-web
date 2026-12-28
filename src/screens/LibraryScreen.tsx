@@ -12,21 +12,28 @@ import {
 import {
   compareVersions,
   DEFAULT_LIBRARY_URL,
+  validateLibraryUrl,
   type Deck,
   type LibraryCatalogDeck,
   type LibraryDeckDocument,
   type LibraryInstallMode,
 } from '../core';
+import { ApkgImportSection } from '../components/ApkgImportSection';
 import { CardRichHtml } from '../components/CardRichHtml';
+import { LibraryGitHubSearch } from '../components/LibraryGitHubSearch';
+import { LibraryUrlAnkiWeb } from '../components/LibraryUrlAnkiWeb';
 import type { AppRoute } from '../hooks/useHashRoute';
 import {
   downloadLibraryMedia,
   fetchAllLibraryCatalogs,
+  fetchLibraryCatalog,
   fetchLibraryDeck,
   type LoadedLibraryCatalog,
 } from '../services/libraryService';
 import { useApp } from '../state/AppContext';
 import { useMediaUpload } from '../state/MediaUploadContext';
+
+type LibraryTab = 'catalog' | 'github' | 'url';
 
 interface LibraryScreenProps {
   onNavigate: (next: AppRoute) => void;
@@ -45,9 +52,16 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({ onNavigate }) => {
     syncConfig,
     installLibraryDeck,
     applyLibrarySubscriptionUpdate,
+    updateSettings,
     showToast,
   } = useApp();
   const { refreshQueue, startUpload } = useMediaUpload();
+
+  const [activeTab, setActiveTab] = useState<LibraryTab>('catalog');
+  const [externalApkg, setExternalApkg] = useState<{ file: File; token: number } | null>(null);
+  const [filePickToken, setFilePickToken] = useState(0);
+  const [showImportWizard, setShowImportWizard] = useState(false);
+  const importSectionRef = React.useRef<HTMLDivElement | null>(null);
 
   const customUrls = meta?.settings.customLibraryUrls ?? [];
   const customUrlsKey = customUrls.join('|');
@@ -79,6 +93,37 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({ onNavigate }) => {
     setLoadErrors(errors);
     setLoading(false);
   }, [customUrlsKey]);
+
+  const handleApkgReady = useCallback((file: File) => {
+    setShowImportWizard(true);
+    setExternalApkg({ file, token: Date.now() });
+    window.setTimeout(() => {
+      importSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 80);
+  }, []);
+
+  const handlePickLocalApkg = useCallback(() => {
+    setShowImportWizard(true);
+    setFilePickToken((t) => t + 1);
+  }, []);
+
+  const handleAddExternalCatalogUrl = useCallback(
+    async (rawUrl: string) => {
+      const check = validateLibraryUrl(rawUrl);
+      if (!check.ok) {
+        throw new Error(check.error);
+      }
+      // Проверяем, что по адресу действительно валидный каталог schemaVersion: 1
+      const parsed = await fetchLibraryCatalog(check.url);
+      const existing = meta?.settings.customLibraryUrls ?? [];
+      if (check.url !== DEFAULT_LIBRARY_URL && !existing.includes(check.url)) {
+        await updateSettings({ customLibraryUrls: [...existing, check.url] });
+      }
+      showToast(`Подключён каталог «${parsed.title}» (${parsed.decks.length} кол.)`);
+      setActiveTab('catalog');
+    },
+    [meta?.settings.customLibraryUrls, updateSettings, showToast],
+  );
 
   useEffect(() => {
     void loadCatalogs();
@@ -315,15 +360,17 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({ onNavigate }) => {
         </div>
 
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-          <button
-            type="button"
-            className="btn btn-secondary"
-            onClick={() => void loadCatalogs()}
-            disabled={loading}
-          >
-            <RefreshCw size={15} className={loading ? 'animate-spin' : undefined} />
-            <span>Обновить каталог</span>
-          </button>
+          {activeTab === 'catalog' && (
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => void loadCatalogs()}
+              disabled={loading}
+            >
+              <RefreshCw size={15} className={loading ? 'animate-spin' : undefined} />
+              <span>Обновить каталог</span>
+            </button>
+          )}
           <button
             type="button"
             className="btn btn-ghost"
@@ -334,7 +381,90 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({ onNavigate }) => {
         </div>
       </header>
 
-      {/* Active Subscriptions */}
+      {/* Tabs Switcher */}
+      <div
+        role="tablist"
+        aria-label="Разделы библиотеки"
+        style={{
+          display: 'inline-flex',
+          gap: 3,
+          padding: 4,
+          borderRadius: 12,
+          backgroundColor: 'var(--bg-surface)',
+          border: '1px solid var(--border-subtle)',
+          alignSelf: 'flex-start',
+          maxWidth: '100%',
+          overflowX: 'auto',
+        }}
+      >
+        {(
+          [
+            { id: 'catalog', label: 'Каталог' },
+            { id: 'github', label: 'Поиск GitHub' },
+            { id: 'url', label: 'Ссылка / AnkiWeb' },
+          ] as Array<{ id: LibraryTab; label: string }>
+        ).map((tab) => {
+          const active = activeTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => setActiveTab(tab.id)}
+              style={{
+                minHeight: 38,
+                padding: '6px 12px',
+                borderRadius: 9,
+                border: 'none',
+                cursor: 'pointer',
+                fontSize: 13,
+                fontWeight: active ? 700 : 500,
+                backgroundColor: active ? 'var(--accent-soft)' : 'transparent',
+                color: active ? 'var(--accent)' : 'var(--text-secondary)',
+                whiteSpace: 'nowrap',
+                flexShrink: 0,
+              }}
+            >
+              {tab.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Reused APKG Import Wizard (always mounted when triggered so file picker works seamlessly) */}
+      <div
+        ref={importSectionRef}
+        style={{ display: showImportWizard ? 'block' : 'none' }}
+      >
+        <ApkgImportSection
+          onNavigate={onNavigate}
+          externalFile={externalApkg}
+          fileInputTriggerToken={filePickToken}
+          onClearExternalFile={() => setExternalApkg(null)}
+        />
+      </div>
+
+      {activeTab === 'github' && (
+        <LibraryGitHubSearch
+          onApkgReady={handleApkgReady}
+          onPickLocalFile={handlePickLocalApkg}
+          onAddCatalogUrl={handleAddExternalCatalogUrl}
+          onSwitchToUrlTab={() => setActiveTab('url')}
+        />
+      )}
+
+      {activeTab === 'url' && (
+        <LibraryUrlAnkiWeb
+          onApkgReady={handleApkgReady}
+          onPickLocalFile={handlePickLocalApkg}
+          onAddCatalogUrl={handleAddExternalCatalogUrl}
+        />
+      )}
+
+      {activeTab === 'catalog' && (
+        <>
+          {/* Active Subscriptions */}
       {subscribedDecks.length > 0 && (
         <section className="surface-card" style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 12 }}>
           <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
@@ -766,6 +896,8 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({ onNavigate }) => {
             </div>
           </div>
         </div>
+      )}
+        </>
       )}
     </div>
   );

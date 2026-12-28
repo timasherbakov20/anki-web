@@ -722,3 +722,48 @@ export async function loadLatestImportCheckpoint(): Promise<ImportCheckpoint | n
   return all[0];
 }
 
+// === Этап 3.3: Локальный TTL-кэш внешних каталогов (поиск GitHub и деревья файлов) ===
+
+interface ExternalCacheEntry<T> {
+  value: T;
+  expiresAt: number;
+  cachedAt: number;
+}
+
+export async function getExternalCache<T>(key: string): Promise<T | null> {
+  try {
+    const db = await getDb();
+    const record = (await db.get('syncState', `ext_cache:${key}`)) as
+      | ExternalCacheEntry<T>
+      | undefined;
+    if (!record) return null;
+    if (Date.now() > record.expiresAt) {
+      await db.delete('syncState', `ext_cache:${key}`);
+      return null;
+    }
+    return record.value;
+  } catch {
+    return null;
+  }
+}
+
+export async function setExternalCache<T>(
+  key: string,
+  value: T,
+  ttlMs = 25 * 60 * 1000,
+): Promise<void> {
+  try {
+    const db = await getDb();
+    const now = Date.now();
+    const entry: ExternalCacheEntry<T> = {
+      value,
+      cachedAt: now,
+      expiresAt: now + ttlMs,
+    };
+    await db.put('syncState', entry, `ext_cache:${key}`);
+  } catch {
+    // Кэш опционален — не блокируем работу при ошибке квоты
+  }
+}
+
+
